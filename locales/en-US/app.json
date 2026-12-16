@@ -854,5 +854,9 @@
       "comet": "Comet",
       "aurora": "Aurora"
     }
+  },
+
+  "notice": {
+    "sealUnavailable": "No encryption key: cookies and passwords kept with tasks are stored in plain text."
   }
 }

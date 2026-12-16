@@ -252,7 +252,16 @@ impl Task {
             || self.options.password.is_some()
             || self.options.post.is_some();
         let options_json = if sensitive {
-            secrets.seal(json.as_bytes()).unwrap_or(json)
+            secrets.seal(json.as_bytes()).unwrap_or_else(|| {
+                // Once per run: a task's state is saved every second, and the cause (no key, or a
+                // failed seal) does not change in between.
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!("storing request details (cookies, a password) unsealed");
+                }
+                json
+            })
         } else {
             json
         };

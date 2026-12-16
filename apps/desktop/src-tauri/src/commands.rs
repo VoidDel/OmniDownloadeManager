@@ -40,6 +40,9 @@ pub struct Bootstrap {
     first: bool,
     /// The app starts with the system (the system's setting, not ours).
     autostart: bool,
+    /// The key that seals stored cookies and passwords exists; without it they are stored in
+    /// plain text, which the window tells the user about.
+    seal_available: bool,
 }
 
 #[tauri::command]
@@ -81,6 +84,7 @@ pub fn app_bootstrap(window: tauri::WebviewWindow, state: State<'_, AppState>) -
             .autolaunch()
             .is_enabled()
             .unwrap_or(false),
+        seal_available: state.seal_available,
     }
 }
 

@@ -59,6 +59,9 @@ pub struct AppState {
     pub in_tray: AtomicBool,
     /// The main window has loaded once in this run; later ones are it coming back.
     pub booted: AtomicBool,
+    /// The key that seals stored request details (cookies, passwords) exists. Without it they
+    /// are stored in plain text, which the window tells the user about once per run.
+    pub seal_available: bool,
 }
 
 impl AppState {

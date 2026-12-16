@@ -854,5 +854,9 @@
       "comet": "彗星",
       "aurora": "極光"
     }
+  },
+
+  "notice": {
+    "sealUnavailable": "加密金鑰無法使用，任務儲存的 Cookie 和密碼將以明文儲存"
   }
 }

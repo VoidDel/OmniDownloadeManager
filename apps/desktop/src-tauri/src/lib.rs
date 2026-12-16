@@ -119,7 +119,9 @@ pub fn run() {
             let db_path = data_dir.join("omni.db");
             let engine_config = settings.engine.clone();
             // Cookies and headers from the browser are stored sealed with this key.
-            let sealing: Arc<dyn omnidl_core::Secrets> = match secrets::load_or_create(&data_dir) {
+            let key = secrets::load_or_create(&data_dir);
+            let seal_available = key.is_some();
+            let sealing: Arc<dyn omnidl_core::Secrets> = match key {
                 Some(key) => Arc::new(omnidl_core::AesSecrets::new(&key)),
                 None => Arc::new(omnidl_core::NoSecrets),
             };
@@ -176,6 +178,7 @@ pub fn run() {
                 prefill: Default::default(),
                 in_tray: Default::default(),
                 booted: Default::default(),
+                seal_available,
             });
             // macOS hands magnet links and opened `.torrent` files over as URLs (Windows and
             // Linux start a second instance with them, see above).

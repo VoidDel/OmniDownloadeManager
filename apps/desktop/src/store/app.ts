@@ -264,6 +264,8 @@ export const useApp = create<State>((set, get) => ({
   boot: async (platform) => {
     set({ platform });
     let background = false;
+    // No key to seal stored cookies and passwords with: said once the words are ready.
+    let plainSecrets = false;
     try {
       await listenApp({
         newTask: (p) => set({ dialog: { kind: 'new', ...p }, view: 'tasks' }),
@@ -365,6 +367,8 @@ export const useApp = create<State>((set, get) => ({
         // Development builds don't: the release they'd find is not what they run. Once per run,
         // not each time the window comes back from the notification area.
         if (import.meta.env.PROD && boot.first && boot.settings.general.checkUpdates) setTimeout(() => void get().checkUpdate(false), 8000);
+        // Cookies and passwords the tasks store are saved unencrypted; once per run.
+        plainSecrets = boot.first && !boot.sealAvailable;
       }
     } catch (e) {
       // Outside the app (the page in a browser) or a failed start: an empty list.
@@ -373,6 +377,7 @@ export const useApp = create<State>((set, get) => ({
     await initI18n(resolveLang(get().settings.language));
     applyTheme(get().settings.appearance, platform);
     set({ ready: true });
+    if (plainSecrets) get().toast('warn', i18n.t('notice.sealUnavailable'));
     return background;
   },
 

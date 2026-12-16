@@ -375,6 +375,9 @@ export interface Bootstrap {
   systemAccent: string | null;
   /** The app starts with the system. */
   autostart: boolean;
+  /** The key that seals stored cookies and passwords exists; without it they are stored in plain
+   *  text, which the window tells the user about. */
+  sealAvailable: boolean;
 }
 
 /** A newer version (src-tauri/src/update.rs). */
