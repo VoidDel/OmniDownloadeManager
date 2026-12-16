@@ -599,3 +599,243 @@ async fn magnet_links_use_the_trackers_of_the_settings() {
     m.shutdown().await;
     bt.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_more_files_after_completion() {
+    let d = dirs();
+    let pack = d.seed.join("pack");
+    write(&pack.join("a.bin"), &content(MIB + 11, 10));
+    write(&pack.join("sub/b.bin"), &content(MIB + 22, 11));
+    write(&pack.join("c.bin"), &content(MIB / 2, 12));
+    let seeder = Seeder::start(&pack, None).await;
+    let torrent = d.downloads.join("pack.torrent");
+    write(&torrent, &seeder.torrent);
+
+    let bt = engine(&d.state, vec![seeder.addr()]);
+    let m = manager(Db::memory().await.unwrap(), bt.clone(), no_seeding()).await;
+    let source = torrent.to_string_lossy().into_owned();
+    let probe = m.probe(&source, &TaskOptions::default()).await.unwrap();
+    let paths: Vec<&str> = probe.files.iter().map(|f| f.path.as_str()).collect();
+    let a = paths.iter().position(|p| *p == "a.bin").unwrap();
+    let b = paths.iter().position(|p| *p == "sub/b.bin").unwrap();
+    let c = paths.iter().position(|p| *p == "c.bin").unwrap();
+    let size_a = probe.files[a].size;
+    let size_b = probe.files[b].size;
+
+    let id = m
+        .add(vec![NewTask {
+            probe: Some(probe),
+            ..new_task(
+                &source,
+                &d.downloads,
+                TaskOptions {
+                    only_files: Some(vec![a]),
+                    ..Default::default()
+                },
+            )
+        }])
+        .await
+        .unwrap()[0]
+        .id;
+    let first = wait_for(&m, id, |t| t.status == TaskStatus::Completed).await;
+    assert_eq!(first.total_bytes, Some(size_a));
+    let out = d.downloads.join("pack");
+    same(&pack.join("a.bin"), &out.join("a.bin"));
+
+    // Select another file after completion: the task downloads it and completes with the new size.
+    m.set_torrent_files(id, vec![a, b]).await.unwrap();
+    let second = wait_for(&m, id, |t| {
+        t.status == TaskStatus::Completed && t.total_bytes == Some(size_a + size_b)
+    })
+    .await;
+    assert_eq!(second.downloaded_bytes, size_a + size_b);
+    same(&pack.join("a.bin"), &out.join("a.bin"));
+    same(&pack.join("sub/b.bin"), &out.join("sub/b.bin"));
+    let detail = m.detail(id).await.unwrap().torrent.unwrap();
+    assert!(detail.files[a].selected);
+    assert!(detail.files[b].selected);
+    assert!(!detail.files[c].selected);
+    m.shutdown().await;
+    bt.stop().await;
+    seeder.session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_more_files_while_seeding() {
+    let d = dirs();
+    let pack = d.seed.join("pack");
+    write(&pack.join("a.bin"), &content(MIB / 2 + 33, 20));
+    write(&pack.join("sub/b.bin"), &content(2 * MIB + 44, 21));
+    // Throttle upload so the Downloading phase after adding b.bin is clearly observable.
+    let seeder = Seeder::start(&pack, Some(MIB as u32)).await;
+    let torrent = d.downloads.join("pack.torrent");
+    write(&torrent, &seeder.torrent);
+
+    let bt = engine(&d.state, vec![seeder.addr()]);
+    let config = EngineConfig {
+        seeding: true,
+        seed_ratio: 0.0,
+        seed_minutes: 0,
+        ..Default::default()
+    };
+    let m = manager(Db::memory().await.unwrap(), bt.clone(), config).await;
+    let source = torrent.to_string_lossy().into_owned();
+    let probe = m.probe(&source, &TaskOptions::default()).await.unwrap();
+    let paths: Vec<&str> = probe.files.iter().map(|f| f.path.as_str()).collect();
+    let a = paths.iter().position(|p| *p == "a.bin").unwrap();
+    let b = paths.iter().position(|p| *p == "sub/b.bin").unwrap();
+    let size_a = probe.files[a].size;
+    let size_b = probe.files[b].size;
+
+    let id = m
+        .add(vec![NewTask {
+            probe: Some(probe),
+            ..new_task(
+                &source,
+                &d.downloads,
+                TaskOptions {
+                    only_files: Some(vec![a]),
+                    ..Default::default()
+                },
+            )
+        }])
+        .await
+        .unwrap()[0]
+        .id;
+    wait_for(&m, id, |t| t.status == TaskStatus::Seeding).await;
+
+    // Choosing the second file while seeding switches back to downloading, fetches it, then
+    // returns to seeding with the updated size.
+    let mut events = m.subscribe();
+    m.set_torrent_files(id, vec![a, b]).await.unwrap();
+    let reseeded = wait_for(&m, id, |t| {
+        t.status == TaskStatus::Seeding && t.total_bytes == Some(size_a + size_b)
+    })
+    .await;
+    assert_eq!(reseeded.downloaded_bytes, size_a + size_b);
+    let mut saw_downloading = false;
+    while let Ok(ev) = events.try_recv() {
+        if let omnidl_core::TaskEvent::Changed { task } = ev
+            && task.id == id
+            && task.status == TaskStatus::Downloading
+        {
+            saw_downloading = true;
+        }
+    }
+    assert!(saw_downloading, "should transition back to Downloading");
+    let out = d.downloads.join("pack");
+    same(&pack.join("a.bin"), &out.join("a.bin"));
+    same(&pack.join("sub/b.bin"), &out.join("sub/b.bin"));
+
+    // Deselecting already downloaded files while seeding is refused.
+    assert_eq!(
+        m.set_torrent_files(id, vec![a]).await.unwrap_err().code,
+        omnidl_core::ErrorCode::InvalidRequest
+    );
+
+    // Stopping seeding finishes with the updated total size.
+    m.pause(&[id]).await.unwrap();
+    let done = wait_for(&m, id, |t| t.status == TaskStatus::Completed).await;
+    assert_eq!(done.total_bytes, Some(size_a + size_b));
+    m.shutdown().await;
+    bt.stop().await;
+    seeder.session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarts_seeding_after_stopping_and_past_ratio_limit() {
+    let d = dirs();
+    let file = d.downloads.join("reseed.flac");
+    let size = MIB;
+    write(&file, &content(size, 30));
+    let made = Seeder::start(&file, None).await;
+    let torrent = d.seed.join("reseed.torrent");
+    write(&torrent, &made.torrent);
+    made.session.stop().await;
+
+    let bt = engine(&d.state, Vec::new());
+    let config = EngineConfig {
+        seeding: true,
+        seed_ratio: 1.0,
+        seed_minutes: 0,
+        ..Default::default()
+    };
+    let m = manager(Db::memory().await.unwrap(), bt.clone(), config).await;
+    let id = m
+        .add(vec![new_task(
+            &torrent.to_string_lossy(),
+            &d.downloads,
+            TaskOptions::default(),
+        )])
+        .await
+        .unwrap()[0]
+        .id;
+    wait_for(&m, id, |t| t.status == TaskStatus::Seeding).await;
+
+    // Manually stop seeding before the 1.0 ratio is reached, then resume: the ratio limit still
+    // applies, so serving leecher 1 automatically stops seeding at 1.0.
+    m.pause(&[id]).await.unwrap();
+    let manually_stopped = wait_for(&m, id, |t| t.status == TaskStatus::Completed).await;
+    assert_eq!(manually_stopped.uploaded_bytes, 0);
+    m.seed(&[id]).await.unwrap();
+    let resumed_under_policy = wait_for(&m, id, |t| t.status == TaskStatus::Seeding).await;
+    assert!(!resumed_under_policy.options.keep_seeding);
+
+    // Leecher 1 pulls the whole file -> ratio 1.0 reached -> task stops seeding and completes.
+    let leech1_dir = d.seed.join("leech1");
+    std::fs::create_dir_all(&leech1_dir).unwrap();
+    let leech1 = session(&leech1_dir, None).await;
+    let engine_addr = local(bt.listen_addr().await.unwrap().unwrap());
+    leech1
+        .add_torrent(
+            AddTorrent::from_bytes(made.torrent.clone()),
+            Some(AddTorrentOptions {
+                output_folder: Some(leech1_dir.to_string_lossy().into_owned()),
+                initial_peers: Some(vec![engine_addr]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let completed = wait_for(&m, id, |t| t.status == TaskStatus::Completed).await;
+    assert!(completed.uploaded_bytes >= size as u64);
+    leech1.stop().await;
+
+    // Now that ratio 1.0 was already reached, restarting seeding ignores the limit and serves
+    // leecher 2 without stopping.
+    m.seed(&[id]).await.unwrap();
+    let seeding = wait_for(&m, id, |t| t.status == TaskStatus::Seeding).await;
+    assert!(seeding.options.keep_seeding);
+
+    let leech2_dir = d.seed.join("leech2");
+    std::fs::create_dir_all(&leech2_dir).unwrap();
+    let leech2 = session(&leech2_dir, None).await;
+    let h2 = leech2
+        .add_torrent(
+            AddTorrent::from_bytes(made.torrent.clone()),
+            Some(AddTorrentOptions {
+                output_folder: Some(leech2_dir.to_string_lossy().into_owned()),
+                initial_peers: Some(vec![engine_addr]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    h2.wait_until_completed().await.unwrap();
+    same(&file, &leech2_dir.join("reseed.flac"));
+    let still_seeding = wait_for(&m, id, |t| {
+        t.status == TaskStatus::Seeding && t.uploaded_bytes >= 2 * size as u64
+    })
+    .await;
+    assert!(still_seeding.options.keep_seeding);
+
+    // Stopping seeding returns to Completed and clears keep_seeding.
+    m.pause(&[id]).await.unwrap();
+    let stopped = wait_for(&m, id, |t| t.status == TaskStatus::Completed).await;
+    assert!(!stopped.options.keep_seeding);
+    m.shutdown().await;
+    bt.stop().await;
+    leech2.stop().await;
+}

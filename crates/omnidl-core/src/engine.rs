@@ -159,6 +159,11 @@ pub trait Checkpoint: Send + Sync {
     async fn seeding(&self, state: &ResumeState) -> Result<()> {
         self.save(state).await
     }
+    /// A seeding torrent has more to download (the user chose more files, or local pieces were
+    /// missing): back to downloading.
+    async fn downloading(&self, state: &ResumeState) -> Result<()> {
+        self.save(state).await
+    }
 }
 
 /// Live numbers of a running download, written by the engine, read by the manager.
@@ -319,9 +324,17 @@ impl JobOptions {
             sync_writes: config.sync_writes,
             speed_limit: task.speed_limit,
             only_files: task.only_files.clone(),
-            seeding: config.seeding,
-            seed_ratio: config.seed_ratio,
-            seed_minutes: config.seed_minutes,
+            seeding: task.keep_seeding || config.seeding,
+            seed_ratio: if task.keep_seeding {
+                0.0
+            } else {
+                config.seed_ratio
+            },
+            seed_minutes: if task.keep_seeding {
+                0
+            } else {
+                config.seed_minutes
+            },
             ftp_connections: task
                 .connections
                 .unwrap_or(config.ftp_connections)
@@ -375,6 +388,21 @@ impl JobOptions {
             ConnMode::Fixed(self.ftp_connections)
         }
     }
+
+    /// Whether the seeding policy says to stop: seeding is off, the share ratio was reached, or
+    /// the seeding duration has elapsed since `completed_at`.
+    pub fn seed_done(&self, uploaded: u64, size: u64, completed_at: Option<i64>) -> bool {
+        if !self.seeding {
+            return true;
+        }
+        let ratio =
+            self.seed_ratio > 0.0 && size > 0 && uploaded as f64 >= self.seed_ratio * size as f64;
+        let time = self.seed_minutes > 0
+            && completed_at.is_some_and(|since| {
+                crate::now_ms() - since >= i64::from(self.seed_minutes) * 60_000
+            });
+        ratio || time
+    }
 }
 
 impl Default for JobOptions {
@@ -400,6 +428,8 @@ pub struct Job {
     pub checkpoint: Arc<dyn Checkpoint>,
     /// How many connections to use, changed while the download runs.
     pub conns: Arc<ConnControl>,
+    /// True when the run started directly in seeding (the user chose to seed a finished torrent).
+    pub start_seeding: bool,
 }
 
 impl Job {

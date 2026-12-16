@@ -77,6 +77,7 @@ fn job(url: &str, dir: &Path, resume: Option<ResumeState>, connections: u32) -> 
         global_limit: RateLimiter::new(None),
         checkpoint: recorder.clone(),
         conns: conns.clone(),
+        start_seeding: false,
     };
     Run {
         job,

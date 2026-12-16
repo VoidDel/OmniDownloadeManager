@@ -244,6 +244,11 @@ pub async fn task_resume(state: State<'_, AppState>, ids: Vec<TaskId>) -> Result
 }
 
 #[tauri::command]
+pub async fn task_seed(state: State<'_, AppState>, ids: Vec<TaskId>) -> Result<()> {
+    state.manager.seed(&ids).await
+}
+
+#[tauri::command]
 pub async fn task_restart(state: State<'_, AppState>, ids: Vec<TaskId>) -> Result<()> {
     state.manager.restart(&ids).await
 }

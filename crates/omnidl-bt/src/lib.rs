@@ -26,8 +26,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
-    ListenerOptions, Magnet, ManagedTorrent, Session, SessionOptions, dht::DhtPersistenceConfig,
-    limits::LimitsConfig,
+    ListenerOptions, Magnet, ManagedTorrent, Session, SessionOptions, TorrentStatsState,
+    dht::DhtPersistenceConfig, limits::LimitsConfig,
 };
 use omnidl_core::{
     DownloadEngine, Error, ErrorCode, Job, JobOptions, Outcome, PeerInfo, ProbeInfo, Result, Task,
@@ -85,11 +85,21 @@ struct Fetched {
     peers: Vec<SocketAddr>,
 }
 
+/// A running torrent task in `BtEngine`.
+#[derive(Clone)]
+pub(crate) struct Active {
+    pub handle: Arc<ManagedTorrent>,
+    pub wake: Arc<tokio::sync::Notify>,
+    pub only_files: Option<Vec<usize>>,
+}
+
 pub struct BtEngine {
     config: BtConfig,
     session: tokio::sync::Mutex<Option<Arc<Session>>>,
     /// The torrents of running tasks.
-    running: Mutex<HashMap<TaskId, Arc<ManagedTorrent>>>,
+    running: Mutex<HashMap<TaskId, Active>>,
+    /// File selections changed while a task is starting or hash-checking (applied once live).
+    pending_files: Mutex<HashMap<TaskId, HashSet<usize>>>,
     /// Metadata fetched by probes, by info hash: adding the task right after needs no second
     /// fetch.
     probed: Mutex<HashMap<String, Fetched>>,
@@ -107,6 +117,7 @@ impl BtEngine {
             config,
             session: tokio::sync::Mutex::new(None),
             running: Mutex::new(HashMap::new()),
+            pending_files: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
             upload_limit: Mutex::new(None),
         }
@@ -326,7 +337,7 @@ impl DownloadEngine for BtEngine {
     }
 
     async fn torrent_detail(&self, task: &Task) -> Option<TorrentDetail> {
-        let handle = self.running.lock().get(&task.id).cloned();
+        let handle = self.running.lock().get(&task.id).map(|a| a.handle.clone());
         let bytes = tokio::fs::read(self.torrent_path(task.id)).await.ok()?;
         let meta = Meta::parse(&bytes).ok()?;
         let only = task.options.only_files.as_deref();
@@ -397,18 +408,45 @@ impl DownloadEngine for BtEngine {
     }
 
     async fn set_files(&self, id: TaskId, files: &[usize]) -> Result<()> {
-        let Some(handle) = self.running.lock().get(&id).cloned() else {
+        let mut sorted = files.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let set: HashSet<usize> = sorted.iter().copied().collect();
+        let active = {
+            let mut running = self.running.lock();
+            running.get_mut(&id).map(|a| {
+                a.only_files = Some(sorted);
+                (a.handle.clone(), a.wake.clone())
+            })
+        };
+        let Some((handle, wake)) = active else {
+            // The task is starting (fetching metadata / adding torrent): `run` applies it next.
+            self.pending_files.lock().insert(id, set);
             return Ok(());
         };
+        if matches!(handle.stats().state, TorrentStatsState::Initializing { .. }) {
+            self.pending_files.lock().insert(id, set);
+            wake.notify_one();
+            return Ok(());
+        }
         let session = self.session().await?;
-        let files: HashSet<usize> = files.iter().copied().collect();
-        session
-            .update_only_files(&handle, &files)
-            .await
-            .map_err(failure)
+        self.pending_files.lock().remove(&id);
+        match session.update_only_files(&handle, &set).await {
+            Ok(()) => {
+                wake.notify_one();
+                Ok(())
+            }
+            Err(_) if matches!(handle.stats().state, TorrentStatsState::Initializing { .. }) => {
+                self.pending_files.lock().insert(id, set);
+                wake.notify_one();
+                Ok(())
+            }
+            Err(e) => Err(failure(e)),
+        }
     }
 
     async fn forget(&self, id: TaskId) {
+        self.pending_files.lock().remove(&id);
         let path = self.torrent_path(id);
         if let Err(e) = tokio::fs::remove_file(&path).await
             && e.kind() != std::io::ErrorKind::NotFound

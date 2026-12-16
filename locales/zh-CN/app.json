@@ -418,7 +418,9 @@
       "detailPanel": "详情面板",
       "showDetail": "显示详情",
       "detailPinned": "详情面板已固定，选中任务时自动显示（点击取消）",
-      "redownload": "重新下载"
+      "redownload": "重新下载",
+      "startSeeding": "开始做种",
+      "stopSeeding": "停止做种"
     },
     "status": {
       "running": "下载中 {count}",
@@ -559,6 +561,7 @@
       "redownload": "重新下载",
       "retry": "重试",
       "stopSeeding": "停止做种",
+      "startSeeding": "开始做种",
       "openFile": "打开文件",
       "restore": "还原"
     },
@@ -604,6 +607,7 @@
       "start": "开始",
       "pause": "暂停",
       "stopSeeding": "停止做种",
+      "startSeeding": "开始做种",
       "redownload": "重新下载",
       "openFolder": "打开文件夹",
       "copyLink": "复制链接",

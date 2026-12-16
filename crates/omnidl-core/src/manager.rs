@@ -219,7 +219,10 @@ impl TaskManager {
             if t.status.is_running() {
                 t.status = match t.status {
                     _ if config.resume_on_startup => TaskStatus::Queued,
-                    TaskStatus::Seeding => TaskStatus::Completed,
+                    TaskStatus::Seeding => {
+                        t.options.keep_seeding = false;
+                        TaskStatus::Completed
+                    }
                     _ => TaskStatus::Paused,
                 };
                 db.update_task(&t.to_record(&*secrets)).await?;
@@ -297,24 +300,74 @@ impl TaskManager {
     }
 
     /// Chooses which files of a torrent task are downloaded (indices in the torrent's order).
-    pub async fn set_torrent_files(&self, id: TaskId, files: Vec<usize>) -> Result<()> {
+    /// Finished and seeding torrents can only add files, never deselect already downloaded ones;
+    /// adding files to a finished torrent queues it so the newly chosen files are downloaded.
+    pub async fn set_torrent_files(&self, id: TaskId, mut files: Vec<usize>) -> Result<()> {
+        files.sort_unstable();
+        files.dedup();
         if files.is_empty() {
             return Err(Error::invalid("choose at least one file"));
         }
-        let (kind, running) = {
+        let (kind, running, requeue, snapshot) = {
             let mut st = self.inner.state.lock();
             let running = st.running.contains_key(&id);
             let t = st.tasks.get_mut(&id).ok_or_else(|| missing(id))?;
             if t.kind != TaskKind::Torrent {
                 return Err(Error::invalid("only a torrent has files to choose"));
             }
+            if t.status == TaskStatus::Removed {
+                return Err(Error::invalid("restore the task first"));
+            }
+            if matches!(t.status, TaskStatus::Completed | TaskStatus::Seeding) {
+                let Some(old) = t.options.only_files.as_deref() else {
+                    return Err(Error::invalid("downloaded files cannot be deselected"));
+                };
+                if old.iter().any(|i| !files.contains(i)) {
+                    return Err(Error::invalid("downloaded files cannot be deselected"));
+                }
+                if !files.iter().any(|i| !old.contains(i)) {
+                    return Ok(());
+                }
+            }
             t.options.only_files = Some(files.clone());
-            (t.kind, running)
+            let requeue = !running && t.status == TaskStatus::Completed;
+            if requeue {
+                t.options.keep_seeding = false;
+                t.status = TaskStatus::Queued;
+                t.completed_at = None;
+                t.error = None;
+            }
+            (t.kind, running, requeue, (!running).then(|| t.clone()))
         };
         if running && let Some(engine) = self.inner.engine(kind) {
             engine.set_files(id, &files).await?;
+        } else if let Some(task) = snapshot
+            && let Some(engine) = self.inner.engine(kind)
+            && let Some(detail) = engine.torrent_detail(&task).await
+        {
+            let total: u64 = detail
+                .files
+                .iter()
+                .filter(|f| f.selected)
+                .map(|f| f.size)
+                .sum();
+            let mut st = self.inner.state.lock();
+            if !st.running.contains_key(&id)
+                && let Some(t) = st.tasks.get_mut(&id)
+                && t.options.only_files.as_deref() == Some(files.as_slice())
+            {
+                t.total_bytes = Some(total);
+                if t.status == TaskStatus::Completed {
+                    t.downloaded_bytes = total;
+                } else {
+                    t.downloaded_bytes = t.downloaded_bytes.min(total);
+                }
+            }
         }
         self.inner.changed(id).await;
+        if requeue {
+            self.inner.schedule();
+        }
         Ok(())
     }
 
@@ -509,6 +562,7 @@ impl TaskManager {
                     && matches!(t.status, TaskStatus::Paused | TaskStatus::Failed)
                 {
                     t.status = TaskStatus::Queued;
+                    t.options.keep_seeding = false;
                     t.error = None;
                     changed.push(*id);
                 }
@@ -518,6 +572,71 @@ impl TaskManager {
             self.inner.changed(id).await;
         }
         self.inner.schedule();
+        Ok(())
+    }
+
+    /// Starts seeding finished torrent tasks again. Tasks that were stopped manually before
+    /// reaching the seeding policy still stop when that policy is met; tasks that already met the
+    /// policy (or when global seeding is off) keep seeding until stopped. Does not take a download
+    /// slot.
+    pub async fn seed(&self, ids: &[TaskId]) -> Result<()> {
+        if self.inner.closing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let config = self.inner.config.read().clone();
+        let mut started = Vec::new();
+        {
+            let mut st = self.inner.state.lock();
+            let State { tasks, running, .. } = &mut *st;
+            for id in ids {
+                if running.contains_key(id) {
+                    continue;
+                }
+                if let Some(t) = tasks.get_mut(id)
+                    && t.kind == TaskKind::Torrent
+                    && t.status == TaskStatus::Completed
+                {
+                    let policy = JobOptions::resolve(
+                        &TaskOptions {
+                            keep_seeding: false,
+                            ..t.options.clone()
+                        },
+                        &config,
+                    );
+                    t.options.keep_seeding = policy.seed_done(
+                        t.uploaded_bytes,
+                        t.total_bytes.unwrap_or(0),
+                        t.completed_at,
+                    );
+                    t.status = TaskStatus::Seeding;
+                    t.error = None;
+                    let progress = Arc::new(Progress::new(t.downloaded_bytes, t.total_bytes));
+                    progress.set_uploaded(t.uploaded_bytes);
+                    running.insert(
+                        *id,
+                        Running {
+                            cancel: CancellationToken::new(),
+                            stop: Stop::None,
+                            progress,
+                            limit: RateLimiter::new(t.options.speed_limit),
+                            conns: Arc::new(ConnControl::default()),
+                            meter: SpeedMeter::default(),
+                            up_meter: SpeedMeter::default(),
+                            // Seeding does not count as download time.
+                            since: None,
+                        },
+                    );
+                    started.push(*id);
+                }
+            }
+        }
+        for id in started {
+            self.inner.changed(id).await;
+            let me = self.inner.clone();
+            tokio::spawn(async move {
+                me.drive(id).await;
+            });
+        }
         Ok(())
     }
 
@@ -548,6 +667,7 @@ impl TaskManager {
                         remove_file(&t.path());
                     }
                     t.status = TaskStatus::Queued;
+                    t.options.keep_seeding = false;
                     t.error = None;
                     t.downloaded_bytes = 0;
                     t.etag = None;
@@ -803,6 +923,7 @@ impl TaskManager {
                 source = magnet(&d);
             }
             let mut options = t.options.clone();
+            options.keep_seeding = false;
             if !with_secrets {
                 options.cookies = None;
                 options.headers.clear();
@@ -1183,6 +1304,7 @@ impl Inner {
                 id,
             }),
             conns,
+            start_seeding: task.status == TaskStatus::Seeding,
         };
         let outcome = engine.run(job).await;
         self.finish(id, outcome).await;
@@ -1279,13 +1401,17 @@ impl Inner {
                     };
                     match stop {
                         Stop::Remove { .. } => {
+                            t.options.keep_seeding = false;
                             t.prev_status = Some(natural);
                             t.status = TaskStatus::Removed;
                         }
                         // Left running in the database: it resumes (or seeds again) on the
                         // next launch.
                         Stop::Shutdown if natural == TaskStatus::Paused || seeding => {}
-                        _ => t.status = natural,
+                        _ => {
+                            t.options.keep_seeding = false;
+                            t.status = natural;
+                        }
                     }
                 }
             }
@@ -1527,6 +1653,28 @@ impl Checkpoint for Saver {
         inner.changed(self.id).await;
         // Its slot is free.
         inner.schedule();
+        Ok(())
+    }
+
+    async fn downloading(&self, s: &ResumeState) -> Result<()> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Ok(());
+        };
+        {
+            let mut st = inner.state.lock();
+            if let Some(r) = st.running.get_mut(&self.id) {
+                r.since.get_or_insert_with(Instant::now);
+            }
+            if let Some(t) = st.tasks.get_mut(&self.id) {
+                t.status = TaskStatus::Downloading;
+                t.total_bytes = s.total;
+                t.downloaded_bytes = s.downloaded();
+                t.completed_at = None;
+                t.error = None;
+            }
+        }
+        inner.save_segments(self.id, s).await?;
+        inner.changed(self.id).await;
         Ok(())
     }
 }

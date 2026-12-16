@@ -480,6 +480,15 @@ export function CommandBar() {
       }),
     ),
   );
+  const seeding = useApp(useShallow((s) => selection.filter((id) => s.tasks[id]?.status === 'seeding')));
+  const seedable = useApp(
+    useShallow((s) =>
+      selection.filter((id) => {
+        const t = s.tasks[id];
+        return t && t.kind === 'torrent' && t.status === 'completed' && !s.missing[id];
+      }),
+    ),
+  );
   const allIds = useApp(useShallow((s) => visibleIds(s.tasks, s.filter, { key: 'added', desc: false })));
   const anyPausable = useApp((s) => Object.values(s.tasks).some((t) => ['queued', 'probing', 'downloading'].includes(t.status)));
   const anyResumable = useApp((s) => Object.values(s.tasks).some((t) => t.status === 'paused' || t.status === 'failed'));
@@ -524,6 +533,18 @@ export function CommandBar() {
             <Icon name="pause" />
             <span className="lbl">{t('shell.cmd.pause')}</span>
           </button>
+          {seeding.length > 0 && (
+            <button type="button" title={t('shell.cmd.stopSeeding')} className="btn" onClick={() => void run(() => api.pause(seeding))}>
+              <Icon name="stop" />
+              <span className="lbl">{t('shell.cmd.stopSeeding')}</span>
+            </button>
+          )}
+          {seedable.length > 0 && (
+            <button type="button" title={t('shell.cmd.startSeeding')} className="btn" onClick={() => void run(() => api.seed(seedable))}>
+              <Icon name="upload" />
+              <span className="lbl">{t('shell.cmd.startSeeding')}</span>
+            </button>
+          )}
           {again.length > 0 && (
             <button type="button" title={t('shell.cmd.redownload')} className="btn" onClick={() => void run(() => api.restart(again))}>
               <Icon name="refresh" />

@@ -36,6 +36,7 @@ export const api = {
   add: (items: NewTask[]) => invoke<Task[]>('task_add', { items }),
   pause: (ids: string[]) => invoke<void>('task_pause', { ids }),
   resume: (ids: string[]) => invoke<void>('task_resume', { ids }),
+  seed: (ids: string[]) => invoke<void>('task_seed', { ids }),
   restart: (ids: string[]) => invoke<void>('task_restart', { ids }),
   remove: (ids: string[], deleteFiles = false) => invoke<void>('task_remove', { ids, deleteFiles }),
   restore: (ids: string[]) => invoke<void>('task_restore', { ids }),

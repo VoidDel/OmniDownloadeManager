@@ -234,6 +234,7 @@ pub fn run() {
             commands::task_add,
             commands::task_pause,
             commands::task_resume,
+            commands::task_seed,
             commands::task_restart,
             commands::task_remove,
             commands::task_restore,

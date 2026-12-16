@@ -16,7 +16,7 @@ import { dropTarget, edgeTarget, stepTarget, type Place } from '../../lib/reorde
 import { ROW_HEIGHT } from '../../lib/theme';
 import type { Task } from '../../lib/types';
 import { STATUS_COLOR, checksumFailed, errorText, nameParts, statusText, textColor } from '../../lib/words';
-import { canReorder, progressOf, questionFor, useApp, visibleIds, type SortKey } from '../../store/app';
+import { canReorder, progressOf, questionFor, useApp, visibleIds, type Filter, type SortKey } from '../../store/app';
 import { EmptyTasks } from './EmptyTasks';
 
 /** Header cells: sort key, label (a translation key), class (numbers align right; c-* drop in narrow panes). */
@@ -30,6 +30,25 @@ const COLUMNS: [SortKey, string, string][] = [
 ];
 
 const PROTO: Record<Task['kind'], string> = { http: 'HTTP', ftp: 'FTP', torrent: 'BT' };
+
+export type DoubleClickAction = 'pause' | 'resume' | 'seed' | 'open' | 'restore' | 'none';
+
+/** What double-clicking a task row does (after any pending auth/conflict prompt):
+ *  - Active downloads toggle pause / resume.
+ *  - In the Torrents and All lists, seeding and finished torrents toggle stop seeding / start seeding.
+ *  - In the Completed list (and for non-torrent finished tasks), finished items open the file. */
+export function doubleClickAction(t: Pick<Task, 'kind' | 'status'>, filter: Filter, missing: boolean): DoubleClickAction {
+  if (t.status === 'removed') return 'restore';
+  if (t.status === 'queued' || t.status === 'probing' || t.status === 'downloading') return 'pause';
+  if (t.status === 'paused' || t.status === 'failed') return 'resume';
+  const toggleSeeding = filter === 'torrent' || filter === 'all';
+  if (t.status === 'seeding') return toggleSeeding ? 'pause' : 'open';
+  if (t.status === 'completed') {
+    if (toggleSeeding && t.kind === 'torrent' && !missing) return 'seed';
+    return 'open';
+  }
+  return 'none';
+}
 
 /** The menu for the selected tasks. `visible`: the list as shown, when its rows can be moved. */
 export function taskMenu(ids: string[], tasks: Record<string, Task>, visible?: string[]): MenuItem[] {
@@ -49,6 +68,7 @@ export function taskMenu(ids: string[], tasks: Record<string, Task>, visible?: s
   const canPause = list.some((t) => ['queued', 'probing', 'downloading'].includes(t.status));
   const canResume = list.some((t) => t.status === 'paused' || t.status === 'failed');
   const seeding = list.filter((t) => t.status === 'seeding').map((t) => t.id);
+  const seedable = list.filter((t) => t.kind === 'torrent' && t.status === 'completed' && !missing[t.id]).map((t) => t.id);
   // The remote file changed, the finished file was deleted or failed its checksum: download it again.
   const changed = list.filter((t) => t.error?.code === 'remote_changed' || checksumFailed(t) || (t.status === 'completed' && missing[t.id])).map((t) => t.id);
   const items: MenuItem[] = [];
@@ -60,6 +80,7 @@ export function taskMenu(ids: string[], tasks: Record<string, Task>, visible?: s
   if (canResume) items.push({ label: i18n.t('table.menu.start'), icon: 'play', run: () => void run(() => api.resume(ids)) });
   if (canPause) items.push({ label: i18n.t('table.menu.pause'), icon: 'pause', run: () => void run(() => api.pause(ids)) });
   if (seeding.length) items.push({ label: i18n.t('table.menu.stopSeeding'), icon: 'stop', run: () => void run(() => api.pause(seeding)) });
+  if (seedable.length) items.push({ label: i18n.t('table.menu.startSeeding'), icon: 'upload', run: () => void run(() => api.seed(seedable)) });
   if (changed.length) items.push({ label: i18n.t('table.menu.redownload'), icon: 'refresh', run: () => void run(() => api.restart(changed)) });
   items.push(
     { separator: true },
@@ -386,15 +407,32 @@ export function TaskTable() {
 
   const onDoubleClick = (e: MouseEvent) => {
     const id = rowAt(e);
-    const t = id ? useApp.getState().tasks[id] : null;
+    const { tasks, filter, missing, run, openTask, openDialog } = useApp.getState();
+    const t = id ? tasks[id] : null;
     if (!t) return;
     if ((e.target as HTMLElement).closest('.grip')) return;
-    const { run, openTask, openDialog } = useApp.getState();
     const question = questionFor(t);
-    if (question) openDialog(question);
-    else if (t.status === 'completed' || t.status === 'seeding') void openTask(t.id);
-    else if (t.status === 'paused' || t.status === 'failed') void run(() => api.resume([t.id]));
-    else if (t.status === 'removed') void run(() => api.restore([t.id]));
+    if (question) {
+      openDialog(question);
+      return;
+    }
+    switch (doubleClickAction(t, filter, !!missing[t.id])) {
+      case 'pause':
+        void run(() => api.pause([t.id]));
+        break;
+      case 'resume':
+        void run(() => api.resume([t.id]));
+        break;
+      case 'seed':
+        void run(() => api.seed([t.id]));
+        break;
+      case 'open':
+        void openTask(t.id);
+        break;
+      case 'restore':
+        void run(() => api.restore([t.id]));
+        break;
+    }
   };
 
   const onContextMenu = (e: MouseEvent) => {

@@ -46,8 +46,20 @@ function blockColor(f: number): string {
 }
 
 /** Segments (and a torrent's files and peers) of a task, refreshed while it runs. */
-function useDetail(id: string, running: boolean, status: Task['status'], every: number): Detail | null {
+function useDetail(id: string, running: boolean, status: Task['status'], revision: string, every: number): [Detail | null, () => Promise<void>] {
   const [detail, setDetail] = useState<Detail | null>(null);
+  const current = useRef(id);
+  useEffect(() => {
+    current.current = id;
+  }, [id]);
+  const refresh = async () => {
+    try {
+      const d = await api.detail(id);
+      if (current.current === id) setDetail(d);
+    } catch {
+      // Ignore transient errors while polling or switching tasks.
+    }
+  };
   useEffect(() => {
     let live = true;
     const load = () =>
@@ -61,9 +73,9 @@ function useDetail(id: string, running: boolean, status: Task['status'], every: 
       live = false;
       clearInterval(t);
     };
-    // `status`: reload once when it settles (paused, failed).
-  }, [id, running, status, every]);
-  return detail?.task.id === id ? detail : null;
+    // `status` and `revision`: reload once when the task settles or its file selection changes.
+  }, [id, running, status, revision, every]);
+  return [detail?.task.id === id ? detail : null, refresh];
 }
 
 /** Speed over the last two minutes. */
@@ -455,19 +467,28 @@ function Segments({ t, segments }: { t: Task; segments: SegmentView[] }) {
   );
 }
 
-/** A torrent's files: which to download (until it is complete), and how far each is. */
-function Files({ t, torrent }: { t: Task; torrent?: TorrentDetail }) {
+/** A torrent's files: which to download (finished/seeding tasks can only add more), and how far each is. */
+function Files({ t, torrent, onRefresh }: { t: Task; torrent?: TorrentDetail; onRefresh: () => Promise<void> }) {
   const run = useApp((s) => s.run);
   const [pending, setPending] = useState<Set<number> | null>(null);
+  const seq = useRef(0);
   const { t: tr } = useTranslation();
   if (!torrent) return <p className="muted det-note">{tr(t.startedAt == null ? 'detail.files.pending' : 'detail.files.none')}</p>;
-  const editable = ['queued', 'probing', 'downloading', 'paused', 'failed'].includes(t.status);
+  const finished = t.status === 'completed' || t.status === 'seeding';
+  const editable = t.status !== 'removed';
+  const locked = finished ? new Set(torrent.files.filter((f) => f.selected).map((f) => f.index)) : undefined;
   const selected = pending ?? new Set(torrent.files.filter((f) => f.selected).map((f) => f.index));
   const choose = (next: Set<number>) => {
+    const req = ++seq.current;
     setPending(next);
-    void run(() => api.setTorrentFiles(t.id, [...next].sort((a, b) => a - b))).finally(() => setPending(null));
+    void run(async () => {
+      await api.setTorrentFiles(t.id, [...next].sort((a, b) => a - b));
+      await onRefresh();
+    }).finally(() => {
+      if (seq.current === req) setPending(null);
+    });
   };
-  return <FileTree files={torrent.files} selected={selected} onChange={editable ? choose : undefined} />;
+  return <FileTree files={torrent.files} selected={selected} locked={locked} onChange={editable ? choose : undefined} />;
 }
 
 /** Connected peers and the trackers. */
@@ -572,6 +593,7 @@ function Primary({ t }: { t: Task }) {
 
 export function TaskDetail({ id }: { id: string }) {
   const t = useApp((s) => s.tasks[id]);
+  const gone = useApp((s) => !!s.missing[id]);
   const pinned = useApp((s) => s.detailPinned);
   const { closeDetail, setDetailPinned } = useApp.getState();
   const run = useApp((s) => s.run);
@@ -580,7 +602,8 @@ export function TaskDetail({ id }: { id: string }) {
   const { t: tr } = useTranslation();
   const bt = t?.kind === 'torrent';
   const running = t?.status === 'downloading' || t?.status === 'probing' || t?.status === 'seeding';
-  const detail = useDetail(id, running, t?.status ?? 'queued', bt ? 1000 : 500);
+  const filesKey = t?.options.onlyFiles?.join(',') ?? '';
+  const [detail, refreshDetail] = useDetail(id, running, t?.status ?? 'queued', filesKey, bt ? 1000 : 500);
   if (!t) return null;
   const segments = detail?.segments ?? [];
   const torrent = detail?.torrent;
@@ -636,7 +659,7 @@ export function TaskDetail({ id }: { id: string }) {
       <div className="det-body">
         {shown === 'overview' && <Overview t={t} segments={segments} torrent={torrent} />}
         {shown === 'segments' && <Segments t={t} segments={segments} />}
-        {shown === 'files' && <Files t={t} torrent={torrent} />}
+        {shown === 'files' && <Files t={t} torrent={torrent} onRefresh={refreshDetail} />}
         {shown === 'peers' && <Peers t={t} torrent={torrent} />}
       </div>
       <div className="det-foot">
@@ -645,6 +668,17 @@ export function TaskDetail({ id }: { id: string }) {
           <Icon name="folderOpen" />
           {tr('detail.openFolder')}
         </button>
+        {bt && t.status === 'completed' && !gone && (
+          <button
+            type="button"
+            className="iconbtn outline"
+            title={tr('detail.action.startSeeding')}
+            aria-label={tr('detail.action.startSeeding')}
+            onClick={() => void run(() => api.seed([t.id]))}
+          >
+            <Icon name="upload" />
+          </button>
+        )}
         <button
           type="button"
           className="iconbtn outline"

@@ -2,6 +2,7 @@
 //! policy is met, or the run is cancelled.
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -9,9 +10,9 @@ use std::{
 use librqbit::{
     AddTorrent, AddTorrentOptions, ManagedTorrent, Session, TorrentStatsState, limits::LimitsConfig,
 };
-use omnidl_core::{Error, ErrorCode, Job, JobOptions, Outcome, ResumeState, Segment, now_ms};
+use omnidl_core::{Error, ErrorCode, Job, Outcome, ResumeState, Segment, now_ms};
 
-use crate::{BtEngine, Fetched, Source, bps, failure, meta::Meta};
+use crate::{Active, BtEngine, Fetched, Source, bps, failure, meta::Meta};
 
 /// How often the torrent's statistics are read.
 const TICK: Duration = Duration::from_millis(500);
@@ -25,12 +26,29 @@ pub(crate) async fn run(engine: &BtEngine, job: Job) -> Outcome {
     };
     let fetched = match metadata(engine, &session, &job).await {
         Ok(Some(f)) => f,
-        Ok(None) => return Outcome::Stopped(ResumeState::default()),
-        Err(e) => return Outcome::Failed(e, None),
+        Ok(None) => {
+            engine.pending_files.lock().remove(&job.id);
+            if job.start_seeding
+                && let Some(r) = job.resume
+            {
+                return Outcome::Completed {
+                    file_name: r.file_name,
+                    total: r.total.unwrap_or(0),
+                };
+            }
+            return Outcome::Stopped(ResumeState::default());
+        }
+        Err(e) => {
+            engine.pending_files.lock().remove(&job.id);
+            return Outcome::Failed(e, None);
+        }
     };
     let meta = match Meta::parse(&fetched.bytes) {
         Ok(m) => m,
-        Err(e) => return Outcome::Failed(e, None),
+        Err(e) => {
+            engine.pending_files.lock().remove(&job.id);
+            return Outcome::Failed(e, None);
+        }
     };
     let source = Source::parse(&job.source).ok();
     let fallback = source.as_ref().map_or_else(
@@ -39,17 +57,22 @@ pub(crate) async fn run(engine: &BtEngine, job: Job) -> Outcome {
     );
     let layout = meta.layout(&fallback);
     // Indices out of range (a hand-edited database) are dropped; none left means all.
-    let only: Option<Vec<usize>> = job
-        .options
-        .only_files
-        .as_ref()
-        .map(|o| {
-            o.iter()
-                .copied()
-                .filter(|&i| i < meta.files.len())
-                .collect()
+    let pending = engine.pending_files.lock().remove(&job.id);
+    let only: Option<Vec<usize>> = pending
+        .map(|s| {
+            let mut v: Vec<usize> = s.into_iter().filter(|&i| i < meta.files.len()).collect();
+            v.sort_unstable();
+            v
         })
-        .filter(|o: &Vec<usize>| !o.is_empty());
+        .or_else(|| {
+            job.options.only_files.as_ref().map(|o| {
+                o.iter()
+                    .copied()
+                    .filter(|&i| i < meta.files.len())
+                    .collect()
+            })
+        })
+        .filter(|o| !o.is_empty());
     let size = meta.size(only.as_deref());
     let mut state = ResumeState {
         file_name: layout.name.clone(),
@@ -67,7 +90,7 @@ pub(crate) async fn run(engine: &BtEngine, job: Job) -> Outcome {
         .running
         .lock()
         .iter()
-        .any(|(id, h)| *id != job.id && h.info_hash().as_string() == meta.info_hash);
+        .any(|(id, a)| *id != job.id && a.handle.info_hash().as_string() == meta.info_hash);
     if busy {
         let e = Error::new(
             ErrorCode::InvalidRequest,
@@ -88,7 +111,7 @@ pub(crate) async fn run(engine: &BtEngine, job: Job) -> Outcome {
         // Existing files are checked and kept: that is how a task resumes.
         overwrite: true,
         output_folder: Some(folder.to_string_lossy().into_owned()),
-        only_files: only,
+        only_files: only.clone(),
         initial_peers: Some(peers),
         // Besides the torrent's own; never for a private one (BEP 27).
         trackers: (!meta.private).then(|| engine.extra_trackers()),
@@ -99,27 +122,50 @@ pub(crate) async fn run(engine: &BtEngine, job: Job) -> Outcome {
         ..Default::default()
     };
     let added = tokio::select! {
-        _ = job.cancel.cancelled() => return Outcome::Stopped(state),
+        _ = job.cancel.cancelled() => {
+            engine.pending_files.lock().remove(&job.id);
+            return if job.start_seeding {
+                Outcome::Completed {
+                    file_name: state.file_name,
+                    total: state.total.unwrap_or(size),
+                }
+            } else {
+                Outcome::Stopped(state)
+            };
+        }
         r = session.add_torrent(AddTorrent::from_bytes(fetched.bytes.clone()), Some(options)) => r,
     };
     let handle = match added.map(|r| r.into_handle()) {
         Ok(Some(h)) => h,
         Ok(None) => {
+            engine.pending_files.lock().remove(&job.id);
             let e = Error::new(ErrorCode::Internal, "the torrent was not added");
             return Outcome::Failed(e, Some(state));
         }
-        Err(e) => return Outcome::Failed(failure(e), Some(state)),
+        Err(e) => {
+            engine.pending_files.lock().remove(&job.id);
+            return Outcome::Failed(failure(e), Some(state));
+        }
     };
-    engine.running.lock().insert(job.id, handle.clone());
-    let outcome = watch(&session, &handle, &job, &mut state).await;
+    let wake = Arc::new(tokio::sync::Notify::new());
+    engine.running.lock().insert(
+        job.id,
+        Active {
+            handle: handle.clone(),
+            wake: wake.clone(),
+            only_files: only,
+        },
+    );
+    let outcome = watch(engine, &session, &handle, &wake, &job, &meta, &mut state).await;
     engine.running.lock().remove(&job.id);
+    engine.pending_files.lock().remove(&job.id);
     if let Err(e) = session.delete(handle.id().into(), false).await {
         tracing::warn!("removing torrent {}: {e:#}", meta.info_hash);
     }
     match outcome {
         Watched::Done => Outcome::Completed {
             file_name: state.file_name,
-            total: size,
+            total: state.total.unwrap_or(size),
         },
         Watched::Cancelled => Outcome::Stopped(state),
         Watched::Failed(e) => Outcome::Failed(e, Some(state)),
@@ -161,14 +207,27 @@ enum Watched {
     Failed(Error),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Downloading,
+    Seeding,
+}
+
 async fn watch(
+    engine: &BtEngine,
     session: &Arc<Session>,
     handle: &Arc<ManagedTorrent>,
+    wake: &Arc<tokio::sync::Notify>,
     job: &Job,
+    meta: &Meta,
     state: &mut ResumeState,
 ) -> Watched {
     let base_uploaded = job.progress.uploaded();
-    let mut seeding = false;
+    let mut phase = if job.start_seeding {
+        Phase::Seeding
+    } else {
+        Phase::Downloading
+    };
     let mut saved = Instant::now();
     // The session's download limit follows the global one (it applies to every torrent).
     let mut download_limit = None;
@@ -177,23 +236,63 @@ async fn watch(
     loop {
         tokio::select! {
             _ = job.cancel.cancelled() => break,
+            _ = wake.notified() => {}
             _ = tick.tick() => {}
         }
-        let s = handle.stats();
+        let mut s = handle.stats();
         if matches!(s.state, TorrentStatsState::Error) {
             let message = s.error.unwrap_or_else(|| "the torrent stopped".into());
             return Watched::Failed(Error::new(ErrorCode::Io, message));
         }
-        let total = s.total_bytes;
-        let have = s.progress_bytes.min(total);
+        let live = matches!(s.state, TorrentStatsState::Live);
+        let pending = if live {
+            engine.pending_files.lock().remove(&job.id)
+        } else {
+            None
+        };
+        if let Some(pending) = pending {
+            let valid: HashSet<usize> = pending
+                .into_iter()
+                .filter(|&i| i < meta.files.len())
+                .collect();
+            if !valid.is_empty()
+                && let Err(e) = session.update_only_files(handle, &valid).await
+            {
+                tracing::warn!("task {}: updating files: {e:#}", job.id);
+            }
+            s = handle.stats();
+        }
+        // Use exact selected-file sizes so partial-torrent totals don't include boundary piece
+        // overlap from unselected adjacent files.
+        let only = engine
+            .running
+            .lock()
+            .get(&job.id)
+            .and_then(|a| a.only_files.clone());
+        let total = meta.size(only.as_deref());
+        let have = if live && s.file_progress.len() == meta.files.len() {
+            s.file_progress
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| only.as_deref().is_none_or(|o| o.contains(i)))
+                .map(|(_, &done)| done)
+                .sum::<u64>()
+                .min(total)
+        } else {
+            s.progress_bytes.min(total)
+        };
         let uploaded = base_uploaded + s.uploaded_bytes;
-        job.progress.set_total(Some(total));
-        job.progress.set_downloaded(have);
+        // While hash-checking a torrent that started directly in seeding, keep its finished counts
+        // instead of flashing 0% progress.
+        if live || phase == Phase::Downloading {
+            job.progress.set_total(Some(total));
+            job.progress.set_downloaded(have);
+            state.total = Some(total);
+            state.segments = segment(total, have);
+        }
         job.progress.set_uploaded(uploaded);
         job.progress
             .set_connections(s.live.as_ref().map_or(0, |l| l.snapshot.peer_stats.live));
-        state.total = Some(total);
-        state.segments = segment(total, have);
 
         let global = job.global_limit.rate();
         if global != download_limit {
@@ -201,20 +300,34 @@ async fn watch(
             download_limit = global;
         }
 
-        if s.finished && !seeding && matches!(s.state, TorrentStatsState::Live) {
-            let since = *state.completed_at.get_or_insert_with(now_ms);
-            if !job.options.seeding || seed_done(&job.options, uploaded, total, since) {
-                return Watched::Done;
+        if live {
+            match phase {
+                Phase::Downloading if s.finished => {
+                    let since = *state.completed_at.get_or_insert_with(now_ms);
+                    if job.options.seed_done(uploaded, total, Some(since)) {
+                        return Watched::Done;
+                    }
+                    phase = Phase::Seeding;
+                    if let Err(e) = job.checkpoint.seeding(state).await {
+                        tracing::warn!("task {}: {e}", job.id);
+                    }
+                }
+                Phase::Seeding if !s.finished => {
+                    // More files were chosen while seeding, or local pieces were missing.
+                    phase = Phase::Downloading;
+                    state.completed_at = None;
+                    if let Err(e) = job.checkpoint.downloading(state).await {
+                        tracing::warn!("task {}: {e}", job.id);
+                    }
+                }
+                Phase::Seeding => {
+                    let since = *state.completed_at.get_or_insert_with(now_ms);
+                    if job.options.seed_done(uploaded, total, Some(since)) {
+                        return Watched::Done;
+                    }
+                }
+                Phase::Downloading => {}
             }
-            seeding = true;
-            if let Err(e) = job.checkpoint.seeding(state).await {
-                tracing::warn!("task {}: {e}", job.id);
-            }
-        } else if seeding
-            && let Some(since) = state.completed_at
-            && seed_done(&job.options, uploaded, total, since)
-        {
-            return Watched::Done;
         }
         if saved.elapsed() >= SAVE_EVERY {
             saved = Instant::now();
@@ -223,18 +336,10 @@ async fn watch(
             }
         }
     }
-    if seeding {
-        Watched::Done
-    } else {
-        Watched::Cancelled
+    match phase {
+        Phase::Seeding => Watched::Done,
+        Phase::Downloading => Watched::Cancelled,
     }
-}
-
-/// The seeding policy: enough uploaded (ratio) or seeded long enough.
-fn seed_done(o: &JobOptions, uploaded: u64, size: u64, since: i64) -> bool {
-    let ratio = o.seed_ratio > 0.0 && size > 0 && uploaded as f64 >= o.seed_ratio * size as f64;
-    let time = o.seed_minutes > 0 && now_ms() - since >= i64::from(o.seed_minutes) * 60_000;
-    ratio || time
 }
 
 /// A torrent's progress as one segment (pieces arrive in any order; the details panel shows
@@ -252,6 +357,8 @@ fn segment(total: u64, have: u64) -> Vec<Segment> {
 
 #[cfg(test)]
 mod tests {
+    use omnidl_core::JobOptions;
+
     use super::*;
 
     #[test]
@@ -262,14 +369,22 @@ mod tests {
             ..Default::default()
         };
         let now = now_ms();
-        assert!(!seed_done(&o(1.5, 0), 100, 100, now));
-        assert!(seed_done(&o(1.5, 0), 150, 100, now));
-        assert!(!seed_done(&o(0.0, 0), 1 << 40, 100, 0), "no limit");
-        assert!(!seed_done(&o(0.0, 60), 0, 100, now));
-        assert!(seed_done(&o(0.0, 60), 0, 100, now - 3_600_000));
+        assert!(!o(1.5, 0).seed_done(100, 100, Some(now)));
+        assert!(o(1.5, 0).seed_done(150, 100, Some(now)));
+        assert!(!o(0.0, 0).seed_done(1 << 40, 100, Some(0)), "no limit");
+        assert!(!o(0.0, 60).seed_done(0, 100, Some(now)));
+        assert!(o(0.0, 60).seed_done(0, 100, Some(now - 3_600_000)));
         assert!(
-            seed_done(&o(2.0, 60), 0, 100, now - 3_600_000),
+            o(2.0, 60).seed_done(0, 100, Some(now - 3_600_000)),
             "either limit"
+        );
+        assert!(
+            JobOptions {
+                seeding: false,
+                ..o(0.0, 0)
+            }
+            .seed_done(0, 100, Some(now)),
+            "seeding disabled"
         );
     }
 }

@@ -418,7 +418,9 @@
       "detailPanel": "詳細パネル",
       "showDetail": "詳細を表示",
       "detailPinned": "詳細パネルは固定されています。タスクを選択すると自動で表示されます（クリックで解除）",
-      "redownload": "再ダウンロード"
+      "redownload": "再ダウンロード",
+      "startSeeding": "シードを開始",
+      "stopSeeding": "シードを停止"
     },
     "status": {
       "running": "ダウンロード中 {count}",
@@ -559,6 +561,7 @@
       "redownload": "再ダウンロード",
       "retry": "再試行",
       "stopSeeding": "シードを停止",
+      "startSeeding": "シードを開始",
       "openFile": "ファイルを開く",
       "restore": "元に戻す"
     },
@@ -604,6 +607,7 @@
       "start": "開始",
       "pause": "一時停止",
       "stopSeeding": "シードを停止",
+      "startSeeding": "シードを開始",
       "redownload": "再ダウンロード",
       "openFolder": "フォルダーを開く",
       "copyLink": "リンクをコピー",

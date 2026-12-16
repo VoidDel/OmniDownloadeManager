@@ -418,7 +418,9 @@
       "detailPanel": "Details panel",
       "showDetail": "Show details",
       "detailPinned": "Details panel pinned: it shows when a task is selected (click to unpin)",
-      "redownload": "Download again"
+      "redownload": "Download again",
+      "startSeeding": "Start seeding",
+      "stopSeeding": "Stop seeding"
     },
     "status": {
       "running": "{count} downloading",
@@ -559,6 +561,7 @@
       "redownload": "Download again",
       "retry": "Retry",
       "stopSeeding": "Stop seeding",
+      "startSeeding": "Start seeding",
       "openFile": "Open file",
       "restore": "Restore"
     },
@@ -604,6 +607,7 @@
       "start": "Start",
       "pause": "Pause",
       "stopSeeding": "Stop seeding",
+      "startSeeding": "Start seeding",
       "redownload": "Download again",
       "openFolder": "Open folder",
       "copyLink": "Copy link",

@@ -62,8 +62,19 @@ const stateOf = (ids: number[], selected: ReadonlySet<number>) => {
   return n === 0 ? 'off' : n === ids.length ? 'on' : 'some';
 };
 
-/** `onChange` absent: read only. At least one file stays chosen. */
-export function FileTree({ files, selected, onChange }: { files: readonly TreeFile[]; selected: ReadonlySet<number>; onChange?: (next: Set<number>) => void }) {
+/** `onChange` absent: read only. `locked`: indices that stay checked (already downloaded).
+ *  At least one file stays chosen. */
+export function FileTree({
+  files,
+  selected,
+  locked,
+  onChange,
+}: {
+  files: readonly TreeFile[];
+  selected: ReadonlySet<number>;
+  locked?: ReadonlySet<number>;
+  onChange?: (next: Set<number>) => void;
+}) {
   const { t } = useTranslation();
   const root = useMemo(() => build(files), [files]);
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
@@ -72,9 +83,9 @@ export function FileTree({ files, selected, onChange }: { files: readonly TreeFi
     const next = new Set(selected);
     for (const i of ids) {
       if (on) next.add(i);
-      else next.delete(i);
+      else if (!locked?.has(i)) next.delete(i);
     }
-    if (next.size > 0) onChange(next);
+    if (next.size > 0 && (next.size !== selected.size || [...next].some((i) => !selected.has(i)))) onChange(next);
   };
   const toggle = (key: string) =>
     setClosed((c) => {
@@ -88,9 +99,10 @@ export function FileTree({ files, selected, onChange }: { files: readonly TreeFi
   const walk = (folder: Folder, depth: number) => {
     for (const d of folder.folders) {
       const open = !closed.has(d.key);
+      const folderLocked = d.all.every((i) => locked?.has(i));
       rows.push(
         <div key={d.key} className="ft-row" style={{ '--depth': depth } as CSSProperties}>
-          <Check state={stateOf(d.all, selected)} label={d.name} disabled={!onChange} onChange={(on) => set(d.all, on)} />
+          <Check state={stateOf(d.all, selected)} label={d.name} disabled={!onChange || folderLocked} onChange={(on) => set(d.all, on)} />
           <button type="button" className="ft-fold" aria-expanded={open} onClick={() => toggle(d.key)}>
             <Icon name="chevronRight" />
             <Icon name={open ? 'folderOpen' : 'folder'} className="ft-ic" />
@@ -104,9 +116,10 @@ export function FileTree({ files, selected, onChange }: { files: readonly TreeFi
     for (const f of folder.files) {
       const name = f.path.split('/').pop() ?? f.path;
       const on = selected.has(f.index);
+      const fileLocked = !!locked?.has(f.index);
       rows.push(
         <label key={f.index} className="ft-row" data-off={!on} style={{ '--depth': depth } as CSSProperties}>
-          <Check state={on ? 'on' : 'off'} label={name} disabled={!onChange} onChange={(v) => set([f.index], v)} />
+          <Check state={on ? 'on' : 'off'} label={name} disabled={!onChange || fileLocked} onChange={(v) => set([f.index], v)} />
           <span className="ft-file">
             <FileIcon name={name} />
             <span className="ft-name" title={f.path}>
@@ -124,10 +137,11 @@ export function FileTree({ files, selected, onChange }: { files: readonly TreeFi
   walk(root, 0);
 
   const chosen = files.filter((f) => selected.has(f.index));
+  const allLocked = root.all.every((i) => locked?.has(i));
   return (
     <div className="ft">
       <div className="ft-head">
-        <Check state={stateOf(root.all, selected)} label={t('fileTree.all')} disabled={!onChange} onChange={(on) => (on ? set(root.all, true) : undefined)} />
+        <Check state={stateOf(root.all, selected)} label={t('fileTree.all')} disabled={!onChange || allLocked} onChange={(on) => (on ? set(root.all, true) : undefined)} />
         <span>{t('fileTree.chosen', { chosen: chosen.length, count: files.length, size: fmt.bytes(chosen.reduce((n, f) => n + f.size, 0)) })}</span>
       </div>
       <div className="ft-list">{rows}</div>

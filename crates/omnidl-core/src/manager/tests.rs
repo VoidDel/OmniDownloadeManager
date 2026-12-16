@@ -875,3 +875,193 @@ async fn exports_the_list_and_imports_it_elsewhere() {
     m.shutdown().await;
     other.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumes_seeding_a_completed_torrent() {
+    let seeder = FakeSeeder::new(None);
+    let config = EngineConfig {
+        max_concurrent: 1,
+        // 5000 B for FakeSeeder's 1000 B torrent: well above the first tick, reached in ~0.5 s.
+        seed_ratio: 5.0,
+        ..Default::default()
+    };
+    let engines: Vec<Arc<dyn DownloadEngine>> =
+        vec![seeder.clone(), FakeEngine::new(1000, 100, 20)];
+    let m = TaskManager::open(Db::memory().await.unwrap(), engines, config)
+        .await
+        .unwrap();
+    let torrent = m.add(vec![new_task(MAGNET, true)]).await.unwrap()[0].clone();
+    let seeding = wait_for(&m, torrent.id, |t| t.status == TaskStatus::Seeding).await;
+    m.pause(&[torrent.id]).await.unwrap();
+    let done = wait_for(&m, torrent.id, |t| t.status == TaskStatus::Completed).await;
+    assert!(!done.options.keep_seeding);
+    assert!(done.uploaded_bytes < 5000, "stopped before ratio");
+    let uploaded_before = done.uploaded_bytes;
+
+    // Stopped manually before the 5.0 ratio (5000 B): resuming still follows the policy
+    // (`keep_seeding == false`), keeps completed_at, and frees the download slot.
+    m.seed(&[torrent.id]).await.unwrap();
+    let reseeded = wait_for(&m, torrent.id, |t| {
+        t.status == TaskStatus::Seeding && t.uploaded_bytes > uploaded_before
+    })
+    .await;
+    assert!(!reseeded.options.keep_seeding);
+    assert_eq!(reseeded.completed_at, seeding.completed_at);
+    assert_eq!(seeder.runs.load(Ordering::SeqCst), 2);
+
+    // An HTTP download still runs immediately (seeding takes no download slot) and `seed`
+    // ignores non-torrent tasks.
+    let http = m
+        .add(vec![new_task("https://example.com/ok.bin", true)])
+        .await
+        .unwrap()[0]
+        .id;
+    wait_for(&m, http, |t| t.status == TaskStatus::Completed).await;
+    m.seed(&[http]).await.unwrap();
+    assert_eq!(m.get(http).unwrap().status, TaskStatus::Completed);
+
+    // Once the 5.0 ratio (5000 B) is reached, stopping and starting seeding again ignores the
+    // already-met policy (`keep_seeding == true`), and stopping clears it again.
+    wait_for(&m, torrent.id, |t| t.uploaded_bytes >= 5000).await;
+    m.pause(&[torrent.id]).await.unwrap();
+    wait_for(&m, torrent.id, |t| t.status == TaskStatus::Completed).await;
+    m.seed(&[torrent.id]).await.unwrap();
+    let past_limit = wait_for(&m, torrent.id, |t| t.status == TaskStatus::Seeding).await;
+    assert!(past_limit.options.keep_seeding);
+
+    m.pause(&[torrent.id]).await.unwrap();
+    let stopped = wait_for(&m, torrent.id, |t| t.status == TaskStatus::Completed).await;
+    assert!(!stopped.options.keep_seeding);
+    assert!(stopped.uploaded_bytes >= 5000);
+    m.shutdown().await;
+}
+
+/// A multi-file torrent engine that completes at once with the total size of the chosen files.
+struct FakeMultiFileTorrent {
+    sizes: Vec<u64>,
+    runs: AtomicU64,
+}
+
+#[async_trait]
+impl DownloadEngine for FakeMultiFileTorrent {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Torrent
+    }
+
+    async fn probe(&self, _: &str, _: &JobOptions) -> Result<ProbeInfo> {
+        Ok(ProbeInfo::default())
+    }
+
+    async fn run(&self, job: Job) -> Outcome {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let only = job.options.only_files.as_deref();
+        let total: u64 = self
+            .sizes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| only.is_none_or(|o| o.contains(i)))
+            .map(|(_, &s)| s)
+            .sum();
+        let state = ResumeState {
+            file_name: "pack".into(),
+            total: Some(total),
+            resumable: true,
+            segments: vec![Segment {
+                start: 0,
+                end: Some(total.saturating_sub(1)),
+                downloaded: total,
+            }],
+            ..Default::default()
+        };
+        job.checkpoint.started(&state).await.unwrap();
+        job.progress.set_total(Some(total));
+        job.progress.set_downloaded(total);
+        Outcome::Completed {
+            file_name: "pack".into(),
+            total,
+        }
+    }
+
+    async fn torrent_detail(&self, task: &Task) -> Option<TorrentDetail> {
+        let only = task.options.only_files.as_deref();
+        let complete = matches!(task.status, TaskStatus::Completed | TaskStatus::Seeding);
+        Some(TorrentDetail {
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            name: "pack".into(),
+            files: self
+                .sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &size)| {
+                    let selected = only.is_none_or(|o| o.contains(&i));
+                    crate::TorrentFile {
+                        index: i,
+                        path: format!("f{i}.bin"),
+                        size,
+                        done: (complete && selected).then_some(size),
+                        selected,
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_more_files_on_a_completed_torrent_downloads_them() {
+    let engine = Arc::new(FakeMultiFileTorrent {
+        sizes: vec![100, 200, 300],
+        runs: AtomicU64::new(0),
+    });
+    let engines: Vec<Arc<dyn DownloadEngine>> = vec![engine.clone()];
+    let m = TaskManager::open(
+        Db::memory().await.unwrap(),
+        engines,
+        EngineConfig::default(),
+    )
+    .await
+    .unwrap();
+    let id = m
+        .add(vec![NewTask {
+            options: TaskOptions {
+                only_files: Some(vec![0]),
+                ..Default::default()
+            },
+            ..new_task(MAGNET, true)
+        }])
+        .await
+        .unwrap()[0]
+        .id;
+    let first = wait_for(&m, id, |t| t.status == TaskStatus::Completed).await;
+    assert_eq!(first.total_bytes, Some(100));
+    assert_eq!(engine.runs.load(Ordering::SeqCst), 1);
+
+    // Adding file 1 re-queues and downloads it.
+    m.set_torrent_files(id, vec![0, 1]).await.unwrap();
+    let second = wait_for(&m, id, |t| {
+        t.status == TaskStatus::Completed && t.total_bytes == Some(300)
+    })
+    .await;
+    assert_eq!(second.downloaded_bytes, 300);
+    assert_eq!(engine.runs.load(Ordering::SeqCst), 2);
+
+    // Deselecting already downloaded files is refused and leaves the task untouched.
+    let err = m.set_torrent_files(id, vec![0]).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    let kept = m.get(id).unwrap();
+    assert_eq!(kept.status, TaskStatus::Completed);
+    assert_eq!(kept.options.only_files, Some(vec![0, 1]));
+    assert_eq!(kept.total_bytes, Some(300));
+    assert_eq!(kept.downloaded_bytes, 300);
+    assert_eq!(engine.runs.load(Ordering::SeqCst), 2);
+
+    // Same when all files were downloaded (`only_files: None`).
+    let all_id = m.add(vec![new_task(MAGNET, true)]).await.unwrap()[0].id;
+    wait_for(&m, all_id, |t| t.status == TaskStatus::Completed).await;
+    assert_eq!(
+        m.set_torrent_files(all_id, vec![0]).await.unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    m.shutdown().await;
+}

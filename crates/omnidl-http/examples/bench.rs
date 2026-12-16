@@ -85,6 +85,7 @@ async fn main() {
         global_limit: RateLimiter::new(None),
         checkpoint: Arc::new(Nothing),
         conns: conns.clone(),
+        start_seeding: false,
     };
     println!(
         "{url}\nmode {mode}, {secs} s, into {}",

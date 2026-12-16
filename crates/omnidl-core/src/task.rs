@@ -96,8 +96,9 @@ impl TaskStatus {
             (Paused, Queued) => true,
             (Failed, Queued) => true,
             (Completed, Seeding | Queued) => true,
-            // Stopping a seeding torrent completes it; quitting queues it for the next launch.
-            (Seeding, Completed | Failed | Queued) => true,
+            // Stopping a seeding torrent completes it; choosing more files resumes downloading;
+            // quitting queues it for the next launch.
+            (Seeding, Downloading | Completed | Failed | Queued) => true,
             (Removed, Paused | Completed | Failed | Queued) => true,
             _ => false,
         }
@@ -375,6 +376,8 @@ mod tests {
         assert!(Paused.can_become(Queued));
         assert!(Failed.can_become(Queued));
         assert!(Downloading.can_become(Completed));
+        assert!(Completed.can_become(Seeding));
+        assert!(Seeding.can_become(Downloading));
         assert!(Completed.can_become(Removed));
         assert!(Removed.can_become(Completed));
         assert!(!Completed.can_become(Paused));

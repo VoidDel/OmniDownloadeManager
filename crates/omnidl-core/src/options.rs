@@ -26,6 +26,11 @@ pub struct TaskOptions {
     pub proxy: Option<ProxyConfig>,
     /// BitTorrent: indices of the files to download, in the torrent's order (`None`: all).
     pub only_files: Option<Vec<usize>>,
+    /// BitTorrent: keep seeding until stopped, ignoring the global seeding switch, ratio and time
+    /// limits (set when the user starts seeding a finished torrent again; cleared when seeding
+    /// stops).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_seeding: bool,
     /// What to do when the file name is taken, for this task (the answer to
     /// `ConflictPolicy::Ask`); unset: as the settings say.
     #[serde(skip_serializing_if = "Option::is_none")]

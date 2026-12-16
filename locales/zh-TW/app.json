@@ -418,7 +418,9 @@
       "detailPanel": "詳細資料窗格",
       "showDetail": "顯示詳細資料",
       "detailPinned": "詳細資料窗格已固定，選取任務時會自動顯示（按一下取消）",
-      "redownload": "重新下載"
+      "redownload": "重新下載",
+      "startSeeding": "開始做種",
+      "stopSeeding": "停止做種"
     },
     "status": {
       "running": "下載中 {count}",
@@ -559,6 +561,7 @@
       "redownload": "重新下載",
       "retry": "重試",
       "stopSeeding": "停止做種",
+      "startSeeding": "開始做種",
       "openFile": "開啟檔案",
       "restore": "還原"
     },
@@ -604,6 +607,7 @@
       "start": "開始",
       "pause": "暫停",
       "stopSeeding": "停止做種",
+      "startSeeding": "開始做種",
       "redownload": "重新下載",
       "openFolder": "開啟資料夾",
       "copyLink": "複製連結",

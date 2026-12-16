@@ -54,6 +54,8 @@ export interface TaskOptions {
   proxy: ProxyConfig | null;
   /** BitTorrent: indices of the files to download (null: all). */
   onlyFiles: number[] | null;
+  /** BitTorrent: keep seeding until stopped, ignoring global seeding limits. */
+  keepSeeding?: boolean;
   /** This task's answer to "a file of this name exists" (the settings' otherwise). */
   conflict?: 'rename' | 'overwrite' | null;
   /** The account: FTP (anonymous when null), or HTTP when the server asks for one; a password
