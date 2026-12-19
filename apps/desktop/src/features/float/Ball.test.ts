@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import rust from '../../../src-tauri/src/settings.rs?raw';
 import i18n from '../../i18n';
 import type { FloatState } from '../../lib/types';
+import css from '../../styles/app.css?raw';
 import { FLOAT_STYLES, level, tempo } from './Ball';
 import { demoAt } from './FloatStylePicker';
 
@@ -52,5 +53,11 @@ describe('the floating ball', () => {
     const read = [...rust.matchAll(/^\s*"(\w+)" => Self::\w+,/gm)].map((m) => m[1]);
     expect(['classic', ...read]).toEqual(FLOAT_STYLES);
     for (const look of FLOAT_STYLES) expect(i18n.exists(`float.style.${look}`)).toBe(true);
+  });
+
+  it('turns off the Linux window border around the ball', () => {
+    // omni-ui frames frameless Linux windows with `:root[data-platform="linux"] body::after`;
+    // the floating ball's window is transparent outside the circle.
+    expect(css).toMatch(/html\.float-root\s+body::after\s*\{\s*content:\s*none\s*!important;\s*\}/);
   });
 });

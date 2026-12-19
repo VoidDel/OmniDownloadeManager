@@ -30,6 +30,7 @@ document.addEventListener('contextmenu', (e) => {
 const label = isTauri() ? getCurrentWindow().label : 'main';
 const quick = label.startsWith('quick-');
 const float = label === 'float';
+if (float) document.documentElement.classList.add('float-root');
 
 // Settings, theme and tasks first, so the first frame is the real one.
 void useApp

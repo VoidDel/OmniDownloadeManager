@@ -463,8 +463,10 @@ html:has(.quick), body:has(.quick) { overflow: hidden; }
 .nt-src .nt-urls { field-sizing: content; min-height: var(--nt-src-h); max-height: calc(8lh + 18px); }
 
 /* ---------------------------------------------------------------- floating ball */
-/* The window is transparent: only the ball shows. */
+/* The window is transparent: only the ball shows (and not omni-ui's 1 px Linux window frame on
+   `body::after`). */
 html.float-root, html.float-root body, html.float-root #root { background: transparent !important; overflow: hidden; }
+html.float-root body::after { content: none !important; }
 .float { width: 100vw; height: 100vh; display: grid; place-items: center; user-select: none; }
 .ball {
   position: relative; width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center;
