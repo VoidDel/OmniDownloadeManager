@@ -186,6 +186,15 @@ pub fn quick_request(
         .map(|p| p.request.clone())
 }
 
+/// The quick-download window as tall as what it shows (logical pixels).
+#[tauri::command]
+pub fn quick_fit(window: WebviewWindow, height: f64) -> Result<()> {
+    if !window.label().starts_with("quick-") {
+        return Err(Error::invalid("not a quick-download window"));
+    }
+    quick::fit(&window, height).map_err(Error::internal)
+}
+
 /// The quick-download window's answer; it closes.
 #[tauri::command]
 pub fn quick_resolve(window: WebviewWindow, state: State<'_, AppState>, decision: quick::Decision) {

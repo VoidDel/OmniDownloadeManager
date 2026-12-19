@@ -161,13 +161,28 @@ pub fn closed(state: &AppState, label: &str) {
     resolve(state, label, Decision::just(QuickAction::Cancel));
 }
 
+/// The window's width; its height follows what the page shows (`fit`).
+const WIDTH: f64 = 560.0;
+/// The usual height ("Advanced" closed).
+const HEIGHT: f64 = 244.0;
+/// Heights the page may ask for.
+const MIN_HEIGHT: f64 = 160.0;
+const MAX_HEIGHT: f64 = 900.0;
+
 /// Hidden until the page has drawn (it shows and focuses itself), its own title bar. The page
 /// sets its height to what it shows ("Advanced" open or not, the language); this is the usual one.
+///
+/// The size is pinned with a minimum and maximum, as the floating ball's is: without them GTK
+/// limits a window that cannot be resized to the web view's natural size, which WebKitGTK gives
+/// as the size of the page's contents. Page and window then grow each other (KDE with display
+/// scaling: a window far larger than its contents).
 fn open_window(app: &AppHandle, label: &str) -> tauri::Result<()> {
     let settings = app.state::<AppState>().settings();
     let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("Omni Download")
-        .inner_size(560.0, 244.0)
+        .inner_size(WIDTH, HEIGHT)
+        .min_inner_size(WIDTH, HEIGHT)
+        .max_inner_size(WIDTH, HEIGHT)
         .resizable(false)
         .maximizable(false)
         .minimizable(false)
@@ -179,4 +194,45 @@ fn open_window(app: &AppHandle, label: &str) -> tauri::Result<()> {
     let w = crate::material::prepare(crate::with_devtools(b), &settings).build()?;
     crate::window_icons(&w.as_ref().window());
     Ok(())
+}
+
+/// The height the page needs, in logical pixels, within what a quick window may be.
+pub fn fit_height(height: f64) -> f64 {
+    if height.is_finite() {
+        height.round().clamp(MIN_HEIGHT, MAX_HEIGHT)
+    } else {
+        HEIGHT
+    }
+}
+
+/// Sets the window to `height` (its width stays), moving its minimum and maximum with it.
+pub fn fit(window: &tauri::WebviewWindow, height: f64) -> tauri::Result<()> {
+    use tauri::LogicalSize;
+    let next = LogicalSize::new(WIDTH, fit_height(height));
+    let now = window
+        .inner_size()?
+        .to_logical::<f64>(window.scale_factor()?)
+        .height;
+    // Growing: the maximum first; shrinking: the minimum first (the limits never cross).
+    if next.height >= now {
+        window.set_max_size(Some(next))?;
+        window.set_min_size(Some(next))?;
+    } else {
+        window.set_min_size(Some(next))?;
+        window.set_max_size(Some(next))?;
+    }
+    window.set_size(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_height_within_bounds() {
+        assert_eq!(fit_height(300.4), 300.0);
+        assert_eq!(fit_height(10.0), MIN_HEIGHT);
+        assert_eq!(fit_height(5000.0), MAX_HEIGHT);
+        assert_eq!(fit_height(f64::NAN), HEIGHT);
+    }
 }

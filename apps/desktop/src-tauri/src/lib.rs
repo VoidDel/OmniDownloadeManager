@@ -263,6 +263,7 @@ pub fn run() {
             browser::http_bridge_new_token,
             browser::quick_request,
             browser::quick_resolve,
+            browser::quick_fit,
             float::float_state,
             float::float_drop,
             float::float_drop_torrent,

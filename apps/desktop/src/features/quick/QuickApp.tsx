@@ -5,7 +5,6 @@
 // window shows itself once it has something to show.
 
 import { isTauri } from '@tauri-apps/api/core';
-import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useEffect, useRef, useState } from 'react';
@@ -130,7 +129,9 @@ export function QuickApp() {
     const fit = () => {
       // Header, body and footer at their own heights, and the window's 1 px border.
       const h = Math.ceil([...el.children].reduce((n, c) => n + c.getBoundingClientRect().height, 0) + 2);
-      if (Math.abs(h - window.innerHeight) > 1) void getCurrentWindow().setSize(new LogicalSize(window.innerWidth, h)).catch(() => undefined);
+      // The app sets the size and the limits with it (see quick.rs: without limits a Linux
+      // window grows with its page).
+      if (Math.abs(h - window.innerHeight) > 1) void api.quickFit(h).catch(() => undefined);
     };
     const ro = new ResizeObserver(fit);
     for (const c of el.children) ro.observe(c);

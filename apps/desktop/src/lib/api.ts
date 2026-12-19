@@ -75,6 +75,8 @@ export const api = {
   httpBridgeNewToken: () => invoke<Integration>('http_bridge_new_token'),
   quickRequest: () => invoke<QuickRequest | null>('quick_request'),
   quickResolve: (decision: QuickDecision) => invoke<void>('quick_resolve', { decision }),
+  /** The quick-download window as tall as what it shows (logical pixels; its width is fixed). */
+  quickFit: (height: number) => invoke<void>('quick_fit', { height }),
 
   ipFilterStatus: () => invoke<{ rules: number; updatedAt: number | null }>('ip_filter_status'),
   /** Makes the block list again from the settings (downloads it when it is a web address). */
