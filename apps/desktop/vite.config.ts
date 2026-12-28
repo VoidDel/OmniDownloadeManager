@@ -33,6 +33,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    css: true,
     include: ['src/**/*.test.ts'],
     setupFiles: ['src/i18n/test-setup.ts'],
   },

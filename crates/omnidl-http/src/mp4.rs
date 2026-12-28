@@ -312,7 +312,7 @@ fn read_stream(f: &mut File, range: Range<u64>, stream: usize) -> Result<(Init, 
     for fr in &mut frags {
         fr.time = first_time(&fr.moof)?.and_then(|(id, t)| {
             let ts = init.tracks.iter().find(|x| x.id == id)?.timescale;
-            (ts > 0).then(|| t as f64 / ts as f64)
+            (ts > 0).then_some(t as f64 / ts as f64)
         });
     }
     Ok((init, frags))
