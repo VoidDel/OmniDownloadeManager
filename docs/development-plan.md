@@ -915,8 +915,8 @@ api.open(id) / reveal(id) / openFolder(path) / diskFree(path)
 
 ### 8.4 供应链与发布
 
-- CI 中运行 `cargo audit`、`cargo deny`（许可证 + 漏洞 + 来源）、`pnpm audit`。
-- 依赖锁定（`Cargo.lock`、`pnpm-lock.yaml`）；Dependabot / Renovate 每周 PR。
+- CI 中运行 `cargo deny`（许可证与来源）；已知漏洞可在本地按需运行 `cargo deny check advisories` 与 `pnpm audit`。
+- 依赖锁定（`Cargo.lock`、`pnpm-lock.yaml`）。
 - 更新包 minisign 签名，私钥仅存于 CI secret；安装包代码签名。
 - 发布 SBOM（`cargo cyclonedx`）。
 
@@ -1089,7 +1089,7 @@ OmniDownloadManager/
 - [x] 任务导出 / 导入（§6.2、§8.2）：JSON；默认不含 Cookie、请求头与密码；不含进度；从种子文件添加的任务导出为磁力链接。入口在“设置 › 常规”（没有单独的“高级”页）。
 - [x] 拒绝 https → http 的重定向（§8.2），可在“设置 › 网络”放行。
 - [x] 下载来源标记（§7.1）：Windows 直接写 `Zone.Identifier` 流（ZoneId=3，带来源链接与引用页，账号从链接里去掉），macOS 写 `com.apple.quarantine`；本机与局域网地址不标记；种子任务不标记。可在“设置 › 下载”关闭。macOS 的实现只经过 CI 的单元测试，未在真机上看过 Gatekeeper 的提示。
-- [x] 供应链（§8.4）：`cargo deny`（许可证、来源每次 CI 检查；漏洞由单独的 Audit 流水线每周及锁文件变动时检查，同时跑 `pnpm audit`）、Dependabot 每周更新、发布时生成 CycloneDX SBOM 并附到 Release。没有单独跑 `cargo audit`：`cargo deny check advisories` 用的是同一个 RustSec 数据库。
+- [x] 供应链（§8.4）：`cargo deny`（许可证、来源每次 CI 检查；已知漏洞可本地运行 `cargo deny check advisories` 与 `pnpm audit`）、发布时生成 CycloneDX SBOM 并附到 Release。没有单独跑 `cargo audit`：`cargo deny check advisories` 用的是同一个 RustSec 数据库。
 - [x] 桌面端 E2E（§11）：见上表。没有用 `tauri-driver`：Windows 上它需要与 WebView2 版本配套的 msedgedriver，而 WebView2 自带 DevTools 端口，扩展的测试已经在用 Playwright；Linux 仍无自动化的窗口测试。应用新增环境变量 `OMNIDL_DATA_DIR`，把设置、任务库和日志放到指定目录，供测试使用。
 
 **性能实测**（Windows 11，release 构建，独立标识的测试副本，WebView2 调试端口打开）：

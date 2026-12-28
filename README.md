@@ -110,7 +110,7 @@ cargo deny check      # 许可证、来源与已知漏洞（规则在 deny.toml�
 pnpm audit --prod     # 前端与扩展的依赖
 ```
 
-CI 每次检查许可证与来源；已知漏洞由单独的 Audit 流水线每周检查一次，锁文件变动时也检查。Dependabot 每周为 Rust、npm 依赖和 GitHub Actions 各开一个更新 PR（`.github/dependabot.yml`）。
+CI 每次检查许可证与来源；已知漏洞可在本地按需运行上述命令检查。
 
 数据位置：数据库 `omni.db` 与 `settings.toml` 在系统的应用数据目录（Windows 为 `%APPDATA%\app.omnidownload.desktop`），日志按天写在应用日志目录（设置 › 常规 › 日志）。
 

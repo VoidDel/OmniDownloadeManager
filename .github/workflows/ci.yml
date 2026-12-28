@@ -2,8 +2,7 @@
 # lint (Linux: themes, tsc, ESLint, rustfmt, clippy) ──► test (Windows, macOS, Linux)
 #                                                    ├► extension (builds, Playwright in Chromium)
 #                                                    └► desktop-e2e (Windows: the app, through its window)
-# deny (licences and sources of the Rust dependencies) runs beside them; known vulnerabilities are
-# checked by the Audit workflow, on its own schedule.
+# deny (licences and sources of the Rust dependencies) runs beside them.
 #
 # Kept cheap like OmniZip's: documentation-only changes do not run it, a newer push cancels the
 # run in progress, every job has a time limit, and only main saves build caches.
