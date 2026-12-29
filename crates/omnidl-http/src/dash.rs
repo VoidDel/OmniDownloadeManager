@@ -21,7 +21,7 @@ const MAX_SEGMENTS: u64 = 200_000;
 
 /// Whether a text is a DASH manifest (its root element `MPD`, with or without a prefix).
 pub(crate) fn is_mpd(text: &str) -> bool {
-    let head = &text[..text.len().min(4096)];
+    let head = &text[..text.floor_char_boundary(4096)];
     head.contains("<MPD") || head.contains(":MPD")
 }
 
@@ -605,6 +605,11 @@ mod tests {
         ));
         assert!(is_mpd("<dash:MPD>"));
         assert!(!is_mpd("#EXTM3U"));
+        // Multi-byte UTF-8 crossing the 4096-byte prefix boundary must not panic.
+        let utf8_comment = format!("<!-- {} -->\n<MPD/>", "中".repeat(1400));
+        assert!(!is_mpd(&utf8_comment));
+        let utf8_with_mpd = format!("<MPD><!-- {} --></MPD>", "中".repeat(1400));
+        assert!(is_mpd(&utf8_with_mpd));
     }
 
     #[test]

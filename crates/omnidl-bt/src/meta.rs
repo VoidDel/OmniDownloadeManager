@@ -68,8 +68,13 @@ impl Meta {
     pub fn layout(&self, fallback: &str) -> Layout {
         if let [file] = self.files.as_slice() {
             let first = file.path.split('/').next().unwrap_or_default();
+            let name = if first.is_empty() || first == "." || first == ".." {
+                filename::sanitize(fallback)
+            } else {
+                first.to_owned()
+            };
             return Layout {
-                name: first.to_owned(),
+                name,
                 subfolder: None,
             };
         }

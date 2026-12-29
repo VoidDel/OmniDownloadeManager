@@ -33,6 +33,10 @@ fn bad(why: impl Into<String>) -> Error {
     Error::new(ErrorCode::Unsupported, why)
 }
 
+fn u8_at(b: &[u8], at: usize) -> Result<u8> {
+    b.get(at).copied().ok_or_else(|| bad("a broken MP4 box"))
+}
+
 fn u32_at(b: &[u8], at: usize) -> Result<u32> {
     b.get(at..at + 4)
         .map(|s| u32::from_be_bytes(s.try_into().unwrap()))
@@ -63,13 +67,21 @@ fn put_u64(b: &mut [u8], at: usize, v: u64) -> Result<()> {
 fn children(b: &[u8], range: Range<usize>) -> Result<Vec<BoxAt>> {
     let mut out = Vec::new();
     let mut at = range.start;
-    while at + 8 <= range.end {
+    while range.end.saturating_sub(at) >= 8 {
         let size = u32_at(b, at)? as usize;
         let kind: FourCc = b[at + 4..at + 8].try_into().unwrap();
         let (body, end) = match size {
             0 => (at + 8, range.end),
-            1 => (at + 16, at + u64_at(b, at + 8)? as usize),
-            n => (at + 8, at + n),
+            1 => {
+                let len =
+                    usize::try_from(u64_at(b, at + 8)?).map_err(|_| bad("a broken MP4 box"))?;
+                let end = at.checked_add(len).ok_or_else(|| bad("a broken MP4 box"))?;
+                (at + 16, end)
+            }
+            n => {
+                let end = at.checked_add(n).ok_or_else(|| bad("a broken MP4 box"))?;
+                (at + 8, end)
+            }
         };
         if end < body || end > range.end {
             return Err(bad("a broken MP4 box"));
@@ -146,7 +158,7 @@ fn read_exact_at(f: &mut File, pos: u64, len: usize) -> std::io::Result<Vec<u8>>
 
 /// A box header in the file at `pos`: `(type, header length, total length)`; `None` at the end.
 fn header_at(f: &mut File, pos: u64, end: u64) -> std::io::Result<Option<(FourCc, u64, u64)>> {
-    if pos + 8 > end {
+    if end.saturating_sub(pos) < 8 {
         return Ok(None);
     }
     let h = read_exact_at(f, pos, 8)?;
@@ -155,6 +167,10 @@ fn header_at(f: &mut File, pos: u64, end: u64) -> std::io::Result<Option<(FourCc
     Ok(Some(match size {
         0 => (kind, 8, end - pos),
         1 => {
+            if end.saturating_sub(pos) < 16 {
+                // Shorter than an extended header: the caller rejects it as broken.
+                return Ok(Some((kind, 16, 0)));
+            }
             let l = read_exact_at(f, pos + 8, 8)?;
             (kind, 16, u64::from_be_bytes(l[..8].try_into().unwrap()))
         }
@@ -191,7 +207,7 @@ fn parse_init(moov: &[u8], ftyp: Option<Vec<u8>>) -> Result<Init> {
                             .trex
                             .push((u32_at(moov, m.body + 4)?, moov[m.start..m.end].to_vec())),
                         b"mehd" => {
-                            init.fragment_duration = Some(if moov[m.body] == 1 {
+                            init.fragment_duration = Some(if u8_at(moov, m.body)? == 1 {
                                 u64_at(moov, m.body + 4)?
                             } else {
                                 u32_at(moov, m.body + 4)? as u64
@@ -218,14 +234,24 @@ fn parse_trak(trak: Vec<u8>) -> Result<Track> {
     let tkhd = find(&trak, t.body..t.end, b"tkhd")?.ok_or_else(|| bad("a track without tkhd"))?;
     let id = u32_at(
         &trak,
-        tkhd.body + if trak[tkhd.body] == 1 { 20 } else { 12 },
+        tkhd.body
+            + if u8_at(&trak, tkhd.body)? == 1 {
+                20
+            } else {
+                12
+            },
     )?;
     let mdia = find(&trak, t.body..t.end, b"mdia")?.ok_or_else(|| bad("a track without mdia"))?;
     let mdhd =
         find(&trak, mdia.body..mdia.end, b"mdhd")?.ok_or_else(|| bad("a track without mdhd"))?;
     let timescale = u32_at(
         &trak,
-        mdhd.body + if trak[mdhd.body] == 1 { 20 } else { 12 },
+        mdhd.body
+            + if u8_at(&trak, mdhd.body)? == 1 {
+                20
+            } else {
+                12
+            },
     )?;
     let handler = match find(&trak, mdia.body..mdia.end, b"hdlr")? {
         Some(h) => trak
@@ -254,7 +280,7 @@ fn first_time(moof: &[u8]) -> Result<Option<(u32, u64)>> {
     let id = u32_at(moof, tfhd.body + 4)?;
     Ok(find(moof, traf.body..traf.end, b"tfdt")?
         .map(|d| {
-            if moof[d.body] == 1 {
+            if u8_at(moof, d.body)? == 1 {
                 u64_at(moof, d.body + 4)
             } else {
                 u32_at(moof, d.body + 4).map(u64::from)
@@ -271,25 +297,29 @@ fn read_stream(f: &mut File, range: Range<u64>, stream: usize) -> Result<(Init, 
     let mut init: Option<Init> = None;
     let mut frags: Vec<Fragment> = Vec::new();
     let mut pos = range.start;
-    while let Some((kind, _, len)) = header_at(f, pos, range.end).map_err(io)? {
-        if len < 8 || pos + len > range.end {
+    while let Some((kind, hdr, len)) = header_at(f, pos, range.end).map_err(io)? {
+        let Some(next) = pos.checked_add(len) else {
+            return Err(bad("a broken MP4 box"));
+        };
+        if len < hdr || next > range.end {
             return Err(bad("a broken MP4 box"));
         }
+        let len_usize = || usize::try_from(len).map_err(|_| bad("a broken MP4 box"));
         match &kind {
             b"ftyp" if ftyp.is_none() => {
-                ftyp = Some(read_exact_at(f, pos, len as usize).map_err(io)?)
+                ftyp = Some(read_exact_at(f, pos, len_usize()?).map_err(io)?)
             }
             // HLS repeats nothing, but a second init section would only be the same one.
             b"moov" if init.is_none() => {
-                let moov = read_exact_at(f, pos, len as usize).map_err(io)?;
+                let moov = read_exact_at(f, pos, len_usize()?).map_err(io)?;
                 init = Some(parse_init(&moov, ftyp.clone())?);
             }
             b"moof" => {
-                let moof = read_exact_at(f, pos, len as usize).map_err(io)?;
+                let moof = read_exact_at(f, pos, len_usize()?).map_err(io)?;
                 frags.push(Fragment {
                     stream,
                     stream_pos: pos - range.start,
-                    rest: pos + len..pos + len,
+                    rest: next..next,
                     time: None,
                     moof,
                 });
@@ -297,13 +327,13 @@ fn read_stream(f: &mut File, range: Range<u64>, stream: usize) -> Result<(Init, 
             // Data of the fragment before (and whatever lies between it and its moof).
             b"mdat" => {
                 if let Some(last) = frags.last_mut() {
-                    last.rest.end = pos + len;
+                    last.rest.end = next;
                 }
             }
             // Indexes into this file, segment types, padding: not copied.
             _ => {}
         }
-        pos += len;
+        pos = next;
     }
     let init = init.ok_or_else(|| bad("no MP4 init section"))?;
     if frags.is_empty() {
@@ -325,7 +355,7 @@ fn with_track_id(trak: &[u8], id: u32) -> Result<Vec<u8>> {
     let mut out = trak.to_vec();
     let t = children(&out, 0..out.len())?[0];
     let tkhd = find(&out, t.body..t.end, b"tkhd")?.ok_or_else(|| bad("a track without tkhd"))?;
-    let at = tkhd.body + if out[tkhd.body] == 1 { 20 } else { 12 };
+    let at = tkhd.body + if u8_at(&out, tkhd.body)? == 1 { 20 } else { 12 };
     put_u32(&mut out, at, id)?;
     Ok(out)
 }
@@ -333,7 +363,7 @@ fn with_track_id(trak: &[u8], id: u32) -> Result<Vec<u8>> {
 /// The joined `moov`: the first stream's header, both streams' tracks, both `trex`.
 fn joined_moov(a: &Init, b: &Init, b_ids: &[(u32, u32)]) -> Result<Vec<u8>> {
     let movie_scale = |mvhd: &[u8]| -> Result<u32> {
-        let at = 8 + if mvhd[8] == 1 { 20 } else { 12 };
+        let at = 8 + if u8_at(mvhd, 8)? == 1 { 20 } else { 12 };
         u32_at(mvhd, at)
     };
     let (sa, sb) = (movie_scale(&a.mvhd)?, movie_scale(&b.mvhd)?);
@@ -355,10 +385,10 @@ fn joined_moov(a: &Init, b: &Init, b_ids: &[(u32, u32)]) -> Result<Vec<u8>> {
 
     // mvhd: the longer duration of the two, and the next free track ID (its last field).
     let mut mvhd = a.mvhd.clone();
-    let v1 = mvhd[8] == 1;
+    let v1 = u8_at(&mvhd, 8)? == 1;
     let dur_at = 8 + if v1 { 24 } else { 16 };
     let dur = |m: &[u8]| -> Result<u64> {
-        if m[8] == 1 {
+        if u8_at(m, 8)? == 1 {
             u64_at(m, 8 + 24)
         } else {
             u32_at(m, 8 + 16).map(u64::from)
@@ -729,5 +759,40 @@ mod tests {
         std::fs::write(&src, [plain.clone(), plain.clone()].concat()).unwrap();
         let n = plain.len() as u64;
         assert!(join(&src, 0..n, n..2 * n, &dir.path().join("o")).is_err());
+    }
+
+    #[test]
+    fn refuses_overflowing_and_truncated_boxes() {
+        // Extended size (`size == 1`) with u64::MAX must return an error, not overflow.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&1u32.to_be_bytes());
+        huge.extend_from_slice(b"free");
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(
+            children(&huge, 0..huge.len()).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+
+        // Extended size shorter than its 16-byte header.
+        let mut short_ext = Vec::new();
+        short_ext.extend_from_slice(&1u32.to_be_bytes());
+        short_ext.extend_from_slice(b"free");
+        short_ext.extend_from_slice(&12u64.to_be_bytes());
+        assert_eq!(
+            children(&short_ext, 0..short_ext.len()).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+
+        // Same overflowing box read from a file stream.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("bad");
+        std::fs::write(&src, &huge).unwrap();
+        let n = huge.len() as u64;
+        assert_eq!(
+            join(&src, 0..n, 0..n, &dir.path().join("o"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Unsupported
+        );
     }
 }
