@@ -8,9 +8,6 @@ import { StrictMode, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createRoot } from 'react-dom/client';
 
-import { App } from './App';
-import { FloatApp } from './features/float/FloatApp';
-import { QuickApp } from './features/quick/QuickApp';
 import { nextFrame } from './lib/frame';
 import { detectPlatform } from './lib/platform';
 import { applyTheme } from './lib/theme';
@@ -26,35 +23,38 @@ document.addEventListener('contextmenu', (e) => {
 });
 
 // The same page serves the main window, the quick-download windows (`quick-<n>`) and the
-// floating ball (`float`).
+// floating ball (`float`); each loads only its own entry chunk alongside `boot`.
 const label = isTauri() ? getCurrentWindow().label : 'main';
 const quick = label.startsWith('quick-');
 const float = label === 'float';
 if (float) document.documentElement.classList.add('float-root');
 
+const loadRoot = (): Promise<ReactNode> => {
+  if (float) return import('./features/float/FloatApp').then(({ FloatApp }) => <FloatApp />);
+  if (quick) return import('./features/quick/QuickApp').then(({ QuickApp }) => <QuickApp />);
+  return import('./App').then(({ App }) => <App platform={platform} />);
+};
+
 // Settings, theme and tasks first, so the first frame is the real one.
-void useApp
-  .getState()
-  .boot(platform)
-  .then((background) => {
-    createRoot(document.getElementById('root')!).render(
-      <StrictMode>
-        <Language>{float ? <FloatApp /> : quick ? <QuickApp /> : <App platform={platform} />}</Language>
-      </StrictMode>,
+void Promise.all([useApp.getState().boot(platform), loadRoot()]).then(([background, root]) => {
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <Language>{root}</Language>
+    </StrictMode>,
+  );
+  // The main window is created hidden; it shows once the first frame is painted (no white
+  // flash), unless the browser bridge started the app in the background. Quick-download
+  // windows show themselves once they have their request, the ball once it is drawn.
+  // A window coming back from the notification area was asked for: it takes the focus too.
+  if (isTauri() && !quick && !float && !background) {
+    nextFrame(() =>
+      nextFrame(() => {
+        const w = getCurrentWindow();
+        void w.show().then(() => w.setFocus());
+      }),
     );
-    // The main window is created hidden; it shows once the first frame is painted (no white
-    // flash), unless the browser bridge started the app in the background. Quick-download
-    // windows show themselves once they have their request, the ball once it is drawn.
-    // A window coming back from the notification area was asked for: it takes the focus too.
-    if (isTauri() && !quick && !float && !background) {
-      nextFrame(() =>
-        nextFrame(() => {
-          const w = getCurrentWindow();
-          void w.show().then(() => w.setFocus());
-        }),
-      );
-    }
-  });
+  }
+});
 
 /** Draws everything again when the language changes: texts made outside components (status,
  *  errors, sizes) follow too. The app's state lives in the store, so nothing is lost. */

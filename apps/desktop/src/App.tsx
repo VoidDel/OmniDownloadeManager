@@ -4,18 +4,19 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { onSystemThemeChange, type Platform } from 'omni-ui';
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Toasts } from './components/ui';
 import { Dialogs } from './features/dialogs/Dialogs';
-import { Settings } from './features/settings/Settings';
 import { CommandBar, ResizeEdges, Sidebar, StatusBar, TitleBar } from './features/shell/Chrome';
 import { TaskDetail } from './features/tasks/TaskDetail';
 import { TaskTable } from './features/tasks/TaskTable';
 import { hasLink } from './lib/links';
 import { applyTheme } from './lib/theme';
 import { detailTask, useApp } from './store/app';
+
+const Settings = lazy(() => import('./features/settings/Settings').then((m) => ({ default: m.Settings })));
 
 /** Window-wide shortcuts: Ctrl/⌘+N new download, Ctrl/⌘+, settings, Ctrl/⌘+F the search box. */
 function useShortcuts() {
@@ -123,7 +124,15 @@ export function App({ platform }: { platform: Platform }) {
         <div className="workarea">
           <div className="listcol">
             {tasks && <CommandBar />}
-            <main className="content">{tasks ? <TaskTable /> : <Settings />}</main>
+            <main className="content">
+              {tasks ? (
+                <TaskTable />
+              ) : (
+                <Suspense fallback={null}>
+                  <Settings />
+                </Suspense>
+              )}
+            </main>
           </div>
           {tasks && shown && <TaskDetail key={shown} id={shown} />}
         </div>
